@@ -236,11 +236,20 @@ public class GeminiClient {
         }
     }
 
+    /** Same as http() but waits long enough for Gemini to watch a few minutes of video. */
+    static String httpLong(String method, String url, String key, String body) throws Exception {
+        return http(method, url, key, body, 180000);
+    }
+
     static String http(String method, String url, String key, String body) throws Exception {
+        return http(method, url, key, body, body != null && body.length() > 2000 ? 15000 : 20000);
+    }
+
+    static String http(String method, String url, String key, String body, int readTimeout) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setRequestMethod(method);
         c.setConnectTimeout(8000);
-        c.setReadTimeout(body != null && body.length() > 2000 ? 15000 : 20000);
+        c.setReadTimeout(readTimeout);
         c.setRequestProperty("x-goog-api-key", key);
         if (body != null) {
             c.setDoOutput(true);

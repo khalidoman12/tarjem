@@ -25,6 +25,20 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".WatchActivity"
+            android:exported="true"
+            android:label="ترجم (ترجمة كاملة)"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize"
+            android:screenOrientation="fullSensor">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".CaptureService"
             android:exported="false"

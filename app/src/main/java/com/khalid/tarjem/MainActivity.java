@@ -114,6 +114,29 @@ public class MainActivity extends Activity {
                 Uri.parse("https://aistudio.google.com/apikey"))));
         root.addView(getKey);
 
+        root.addView(label("🎬 ترجمة أفلام لمقاطع يوتيوب (الأدق، بدون تأخير)", 17, true));
+        TextView filmHint = label("في يوتيوب اضغط «مشاركة» واختر «ترجم (ترجمة كاملة)»، أو الصق الرابط هنا:", 14, false);
+        filmHint.setTextColor(0xFF4B5563);
+        root.addView(filmHint);
+        EditText linkInput = new EditText(this);
+        linkInput.setHint("رابط المقطع");
+        linkInput.setSingleLine(true);
+        root.addView(linkInput);
+        Button film = bigButton("🎬  شغّل المقطع مع ترجمة كاملة", 0xFFDC2626);
+        film.setOnClickListener(v -> {
+            saveSettings();
+            String link = linkInput.getText().toString().trim();
+            if (link.isEmpty()) {
+                android.content.ClipboardManager cm = getSystemService(android.content.ClipboardManager.class);
+                if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip().getItemCount() > 0) {
+                    CharSequence c = cm.getPrimaryClip().getItemAt(0).getText();
+                    if (c != null) link = c.toString();
+                }
+            }
+            startActivity(new Intent(this, WatchActivity.class).putExtra("url", link));
+        });
+        root.addView(film);
+
         root.addView(label("مفتاح Groq (مجاني، الأسرع)", 17, true));
         groqInput = new EditText(this);
         groqInput.setHint("الصق مفتاح Groq هنا");

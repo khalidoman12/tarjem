@@ -36,7 +36,9 @@ public class MainActivity extends Activity {
 
     SharedPreferences prefs;
     EditText keyInput, groqInput;
-    RadioGroup engineGroup;
+    RadioGroup engineGroup, localModelGroup;
+    android.widget.CheckBox smartBox;
+    TextView modelStatus;
     RadioGroup modeGroup, speedGroup;
     TextView status;
 
@@ -125,12 +127,37 @@ public class MainActivity extends Activity {
                 Uri.parse("https://console.groq.com/keys"))));
         root.addView(getGroq);
 
-        root.addView(label("المحرك الأساسي", 17, true));
+        root.addView(label("المحرك", 17, true));
         engineGroup = new RadioGroup(this);
-        engineGroup.addView(radio("Groq أول (أسرع، أنصح فيه)", 202));
-        engineGroup.addView(radio("جيميناي أول", 201));
-        engineGroup.check("gemini".equals(prefs.getString("engine", "groq")) ? 201 : 202);
+        engineGroup.addView(radio("داخل الجوال (بدون زحمة ولا تقطيع، أنصح فيه)", 203));
+        engineGroup.addView(radio("جيميناي من الإنترنت", 201));
+        engineGroup.addView(radio("Groq من الإنترنت", 202));
+        String eng = prefs.getString("engine", "local");
+        engineGroup.check(eng.equals("gemini") ? 201 : eng.equals("groq") ? 202 : 203);
         root.addView(engineGroup);
+
+        root.addView(label("نموذج الصوت داخل الجوال", 17, true));
+        localModelGroup = new RadioGroup(this);
+        for (int i = 0; i < ModelStore.MODELS.length; i++) {
+            localModelGroup.addView(radio(ModelStore.MODELS[i][2], 300 + i));
+        }
+        String lm = prefs.getString("localModel", "small");
+        for (int i = 0; i < ModelStore.MODELS.length; i++) {
+            if (ModelStore.MODELS[i][0].equals(lm)) localModelGroup.check(300 + i);
+        }
+        localModelGroup.setOnCheckedChangeListener((g, id) -> { saveSettings(); refreshModelStatus(); });
+        root.addView(localModelGroup);
+        modelStatus = label("", 14, false);
+        root.addView(modelStatus);
+        Button dl = bigButton("⬇  تنزيل نموذج الصوت (مرة وحدة)", 0xFF7C3AED);
+        dl.setOnClickListener(v -> downloadModel());
+        root.addView(dl);
+        smartBox = new android.widget.CheckBox(this);
+        smartBox.setText("صياغة أذكى بجيميناي لما يكون متاح (الترجمة تطلع فوراً، وتتحسن بعد لحظة)");
+        smartBox.setTextSize(14);
+        smartBox.setChecked(prefs.getBoolean("smart", true));
+        root.addView(smartBox);
+        refreshModelStatus();
 
         root.addView(label("طريقة الترجمة", 17, true));
         modeGroup = new RadioGroup(this);
@@ -183,7 +210,11 @@ public class MainActivity extends Activity {
         prefs.edit()
                 .putString("key", keyInput.getText().toString().trim())
                 .putString("groqKey", groqInput.getText().toString().trim())
-                .putString("engine", engineGroup.getCheckedRadioButtonId() == 202 ? "groq" : "gemini")
+                .putString("engine", engineGroup.getCheckedRadioButtonId() == 202 ? "groq"
+                        : engineGroup.getCheckedRadioButtonId() == 201 ? "gemini" : "local")
+                .putString("localModel", ModelStore.MODELS[Math.max(0, Math.min(ModelStore.MODELS.length - 1,
+                        localModelGroup.getCheckedRadioButtonId() - 300))][0])
+                .putBoolean("smart", smartBox.isChecked())
                 .putBoolean("dub", modeGroup.getCheckedRadioButtonId() == 102)
                 .putInt("chunk", speedGroup.getCheckedRadioButtonId() > 0 ? speedGroup.getCheckedRadioButtonId() : 3)
                 .apply();
@@ -191,7 +222,12 @@ public class MainActivity extends Activity {
 
     void startFlow() {
         saveSettings();
-        if (prefs.getString("key", "").isEmpty() && prefs.getString("groqKey", "").isEmpty()) {
+        boolean isLocal = "local".equals(prefs.getString("engine", "local"));
+        if (isLocal && !ModelStore.ready(this, prefs.getString("localModel", "small"))) {
+            status.setText("نزّل نموذج الصوت أول من الزر البنفسجي.");
+            return;
+        }
+        if (!isLocal && prefs.getString("key", "").isEmpty() && prefs.getString("groqKey", "").isEmpty()) {
             status.setText("حط مفتاح جيميناي أو Groq أول.");
             return;
         }
@@ -250,6 +286,40 @@ public class MainActivity extends Activity {
         startForegroundService(s);
         status.setText("شغّال! افتح اليوتيوب أو أي تطبيق فيديو.");
         moveTaskToBack(true);
+    }
+
+    void refreshModelStatus() {
+        if (modelStatus == null) return;
+        String id = prefs.getString("localModel", "small");
+        modelStatus.setText(ModelStore.ready(this, id) ? "✓ النموذج جاهز على جوالك" : "النموذج ما نزل للحين");
+    }
+
+    volatile boolean downloading = false;
+
+    void downloadModel() {
+        saveSettings();
+        if (downloading) return;
+        String id = prefs.getString("localModel", "small");
+        if (ModelStore.ready(this, id)) { refreshModelStatus(); return; }
+        downloading = true;
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        modelStatus.setText("جاري التنزيل… خلّ التطبيق مفتوح");
+        new Thread(() -> {
+            String msg;
+            try {
+                ModelStore.download(this, id, pct -> runOnUiThread(() ->
+                        modelStatus.setText(pct >= 0 ? "جاري التنزيل… " + pct + "%" : "جاري التنزيل…")));
+                msg = "✓ النموذج جاهز على جوالك. اختر «داخل الجوال» واضغط تشغيل.";
+            } catch (Exception e) {
+                msg = "✗ ما كمل التنزيل (" + e.getMessage() + ")، تأكد من الإنترنت وجرّب مرة ثانية";
+            }
+            downloading = false;
+            final String m = msg;
+            runOnUiThread(() -> {
+                modelStatus.setText(m);
+                getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            });
+        }).start();
     }
 
     void testKey() {

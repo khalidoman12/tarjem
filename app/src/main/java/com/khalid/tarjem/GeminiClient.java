@@ -172,6 +172,46 @@ public class GeminiClient {
         return t;
     }
 
+    /** Text-only polish: turns a heard sentence into natural Arabic. Small and fast. */
+    public static String translateText(String key, String model, String lang, String text, String context) throws Exception {
+        String user = (context.isEmpty() ? "" :
+                "Previous subtitles, for context only (do not repeat them):\n" + context + "\n\n")
+                + "Transcript (" + lang + ") to translate:\n" + text;
+        JSONObject req = new JSONObject()
+                .put("systemInstruction", new JSONObject().put("parts",
+                        new JSONArray().put(new JSONObject().put("text", GroqClient.TRANSLATE_PROMPT))))
+                .put("contents", new JSONArray().put(new JSONObject().put("role", "user")
+                        .put("parts", new JSONArray().put(new JSONObject().put("text", user)))));
+        if (sendGenerationConfig) {
+            JSONObject thinking = model.contains("2.5")
+                    ? new JSONObject().put("thinkingBudget", 0)
+                    : new JSONObject().put("thinkingLevel", "low");
+            req.put("generationConfig", new JSONObject().put("thinkingConfig", thinking));
+        }
+        String resp;
+        try {
+            resp = http("POST", BASE + "models/" + model + ":generateContent", key, req.toString());
+        } catch (ApiException e) {
+            if (e.code == 400 && sendGenerationConfig && !String.valueOf(e.getMessage()).contains("API key")) {
+                sendGenerationConfig = false;
+                return translateText(key, model, lang, text, context);
+            }
+            throw e;
+        }
+        JSONArray cands = new JSONObject(resp).optJSONArray("candidates");
+        if (cands == null || cands.length() == 0) return "";
+        JSONArray parts = cands.getJSONObject(0).optJSONObject("content") == null ? null
+                : cands.getJSONObject(0).getJSONObject("content").optJSONArray("parts");
+        if (parts == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.length(); i++) {
+            JSONObject pt = parts.getJSONObject(i);
+            if (!pt.optBoolean("thought", false)) sb.append(pt.optString("text", ""));
+        }
+        String t = sb.toString().trim();
+        return t.equals("-") ? "" : t;
+    }
+
     /** Sends a tiny text request to one model; returns "" when it works, or the error. */
     public static String ping(String key, String model) {
         try {

@@ -20,6 +20,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.14.3'
+      - name: Get whisper.cpp
+        run: git clone --depth 1 --branch v1.7.5 https://github.com/ggml-org/whisper.cpp app/src/main/cpp/whisper.cpp
       - name: Build
         run: gradle assembleDebug --no-daemon --stacktrace
       - run: cp app/build/outputs/apk/debug/app-debug.apk Tarjem.apk

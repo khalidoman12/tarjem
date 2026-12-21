@@ -66,6 +66,10 @@ public class CaptureService extends Service {
     int failures = 0;
     final java.util.Map<String, Long> cooldownUntil = new java.util.HashMap<>();
     String groqKey = "";
+    LocalEngine local;
+    boolean smart;
+    volatile int seq = 0;
+    final java.util.concurrent.ExecutorService polisher = java.util.concurrent.Executors.newSingleThreadExecutor();
     volatile String lastEngine = "";
     volatile String lastError = "";
     int errorStreak = 0;
@@ -262,7 +266,7 @@ public class CaptureService extends Service {
     String translateClip(byte[] pcm) throws Exception {
         byte[] wav = wav(pcm);
         String ctx = String.join("\n", history);
-        boolean groqFirst = !"gemini".equals(prefs.getString("engine", "groq"));
+        boolean groqFirst = "groq".equals(prefs.getString("engine", "local"));
         boolean hasGemini = !key.isEmpty(), hasGroq = !groqKey.isEmpty();
         Exception last = null;
         for (int round = 0; round < 2; round++) {
@@ -316,7 +320,87 @@ public class CaptureService extends Service {
         return e.getClass().getSimpleName();
     }
 
+    /** Fully on-device path: hear on the phone, translate on the phone, optionally polish with Gemini. */
+    void localLoop() {
+        String modelId = prefs.getString("localModel", "small");
+        if (!ModelStore.ready(this, modelId)) {
+            showText("نزّل نموذج الصوت من داخل «ترجم» أول");
+            return;
+        }
+        setStatus("يحمّل النموذج…");
+        try {
+            local = new LocalEngine(this, modelId);
+        } catch (Throwable t) {
+            showText("ما قدرت أشغّل النموذج: " + t.getMessage());
+            return;
+        }
+        if (!local.ok()) {
+            showText("ملف النموذج خربان، نزّله مرة ثانية");
+            return;
+        }
+        smart = prefs.getBoolean("smart", true) && !key.isEmpty();
+        if (smart) loadModels(false);
+        setStatus("يستمع… (داخل الجوال)");
+        while (running) {
+            byte[] pcm;
+            try {
+                pcm = queue.pollFirst(500, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                break;
+            }
+            if (pcm == null || paused) continue;
+            setStatus("يسمع…");
+            try {
+                String[] heard = local.hear(pcm);
+                String lang = heard[0], said = heard[1];
+                if (said.isEmpty()) { setStatus("يستمع… (داخل الجوال)"); continue; }
+                String quick = local.translate(lang, said);
+                final int my = ++seq;
+                final String ctx = String.join("\n", history);
+                if (running && !paused && !quick.isEmpty()) {
+                    showText(quick);
+                    if (!smart) speak(quick);
+                }
+                history.add(quick);
+                while (history.size() > 3) history.removeFirst();
+                if (smart) {
+                    // A smarter wording replaces the quick one a moment later, if the service answers in time.
+                    polisher.execute(() -> {
+                        String m = availableModel();
+                        String better = "";
+                        if (m != null) {
+                            try {
+                                better = GeminiClient.translateText(key, m, lang, said, ctx);
+                            } catch (GeminiClient.ApiException e) {
+                                if (e.code == 404) drop(m);
+                                else rest(m, e.code == 429 ? 90_000 : 60_000);
+                            } catch (Exception e) {
+                                rest(m, 30_000);
+                            }
+                        }
+                        if (my == seq && running && !paused) {
+                            if (!better.isEmpty()) {
+                                showText(better);
+                                try { history.set(history.size() - 1, better); } catch (Exception ignored) { }
+                                speak(better);
+                            } else {
+                                speak(quick);
+                            }
+                        }
+                    });
+                }
+                setStatus("يستمع… (داخل الجوال" + (smart ? " + جيميناي" : "") + ")");
+            } catch (Exception e) {
+                setStatus("خطأ بسيط، أكمل… " + e.getClass().getSimpleName());
+            }
+        }
+    }
+
     void workerLoop() {
+        if ("local".equals(prefs.getString("engine", "local"))) {
+            localLoop();
+            return;
+        }
         setStatus("يجهّز…");
         if (!key.isEmpty()) loadModels(false);
         if (key.isEmpty() && groqKey.isEmpty()) {
@@ -612,6 +696,10 @@ public class CaptureService extends Service {
             if (overlay != null && wm != null) wm.removeView(overlay);
         } catch (Exception ignored) { }
         overlay = null;
+        polisher.shutdownNow();
+        final LocalEngine le = local;
+        local = null;
+        if (le != null) new Thread(() -> { try { Thread.sleep(1500); } catch (Exception ignored) { } le.close(); }).start();
         if (tts != null) {
             tts.stop();
             tts.shutdown();

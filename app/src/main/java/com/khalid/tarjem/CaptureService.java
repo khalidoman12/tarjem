@@ -64,9 +64,11 @@ public class CaptureService extends Service {
     volatile String model;
     java.util.List<String> candidates = new java.util.ArrayList<>();
     int failures = 0;
+    final java.util.Map<String, Long> cooldownUntil = new java.util.HashMap<>();
     String groqKey = "";
     volatile String lastEngine = "";
     volatile String lastError = "";
+    int errorStreak = 0;
     int chunkSec;
     boolean dub;
     float textSize;
@@ -226,21 +228,37 @@ public class CaptureService extends Service {
             if (list == null || list.isEmpty()) list = GeminiClient.FALLBACK_MODEL;
             prefs.edit().putString("models", list).apply();
         }
-        candidates = new java.util.ArrayList<>(java.util.Arrays.asList(list.split(",")));
+        candidates = new java.util.ArrayList<>();
+        for (String id : list.split(",")) {
+            if (!id.isEmpty() && GeminiClient.score(id) >= 0 && !candidates.contains(id)) candidates.add(id);
+        }
         if (candidates.isEmpty()) candidates.add(GeminiClient.FALLBACK_MODEL);
         model = candidates.get(0);
     }
 
-    /** Moves to the next candidate model; returns false when every one has been tried. */
-    boolean nextModel() {
-        int i = candidates.indexOf(model);
-        if (i < 0 || i + 1 >= candidates.size()) return false;
-        model = candidates.get(i + 1);
-        setStatus("يجرب " + model);
-        return true;
+    /** Best candidate that is not resting after a "busy" reply; null if all are resting. */
+    String availableModel() {
+        long now = System.currentTimeMillis();
+        for (String m : candidates) {
+            Long until = cooldownUntil.get(m);
+            if (until == null || until < now) return m;
+        }
+        return null;
     }
 
-    /** Gemini first (or Groq first if chosen); whichever fails, the other one takes the clip. */
+    /** Busy or slow: rest this model for a minute and use the next one meanwhile. */
+    void rest(String m, long ms) {
+        cooldownUntil.put(m, System.currentTimeMillis() + ms);
+    }
+
+    /** Gone for good (404): drop it from the list and remember that. */
+    void drop(String m) {
+        if (candidates.size() <= 1) return;
+        candidates.remove(m);
+        prefs.edit().putString("models", String.join(",", candidates)).apply();
+    }
+
+    /** Gemini first (or Groq first if chosen); busy models rest and the next one takes over at once. */
     String translateClip(byte[] pcm) throws Exception {
         byte[] wav = wav(pcm);
         String ctx = String.join("\n", history);
@@ -249,42 +267,53 @@ public class CaptureService extends Service {
         Exception last = null;
         for (int round = 0; round < 2; round++) {
             boolean useGroq = (round == 0) == groqFirst;
-            if (useGroq ? !hasGroq : !hasGemini) continue;
-            try {
-                if (useGroq) {
+            if (useGroq) {
+                if (!hasGroq) continue;
+                try {
                     String t = GroqClient.translate(groqKey, wav, ctx);
                     lastEngine = "Groq";
                     return t;
-                } else {
-                    String t = GeminiClient.translate(key, model, wav, ctx);
-                    lastEngine = "Gemini";
-                    if (failures > 0) {
-                        failures = 0;
-                        java.util.List<String> reordered = new java.util.ArrayList<>(candidates);
-                        reordered.remove(model);
-                        reordered.add(0, model);
-                        candidates = reordered;
-                        prefs.edit().putString("models", String.join(",", reordered)).apply();
-                    }
+                } catch (Exception e) {
+                    last = e;
+                    lastError = "Groq: " + describe(e);
+                }
+                continue;
+            }
+            if (!hasGemini) continue;
+            // Up to three Gemini models for this one clip, skipping busy ones.
+            for (int attempt = 0; attempt < 3; attempt++) {
+                String m = availableModel();
+                if (m == null) break;
+                try {
+                    String t = GeminiClient.translate(key, m, wav, ctx);
+                    model = m;
+                    lastEngine = shortName(m);
                     return t;
+                } catch (GeminiClient.ApiException e) {
+                    last = e;
+                    lastError = m + " " + e.code;
+                    if (e.code == 404) drop(m);
+                    else if (e.code == 503 || e.code == 500 || e.code == 502 || e.code == 504) rest(m, 60_000);
+                    else if (e.code == 429) rest(m, 90_000);
+                    else throw e;                       // key problems etc.: report, don't hop
+                } catch (java.net.SocketTimeoutException e) {
+                    last = e;
+                    lastError = m + " بطيء";
+                    rest(m, 45_000);
                 }
-            } catch (GeminiClient.ApiException e) {
-                last = e;
-                lastError = (useGroq ? "Groq" : model) + " " + e.code + ": " + GeminiClient.detail(e.getMessage());
-                if (!useGroq && (e.code == 404 || e.code >= 500 || e.code == 429)) {
-                    failures++;
-                    if (!nextModel()) {
-                        model = candidates.get(0);
-                        failures = 0;
-                    }
-                }
-            } catch (Exception e) {
-                last = e;
-                lastError = (useGroq ? "Groq" : "Gemini") + ": " + e.getClass().getSimpleName();
             }
         }
         if (last == null) throw new IllegalStateException("no key");
         throw last;
+    }
+
+    static String shortName(String m) {
+        return m.replace("gemini-", "").replace("-latest", "");
+    }
+
+    static String describe(Exception e) {
+        if (e instanceof GeminiClient.ApiException) return String.valueOf(((GeminiClient.ApiException) e).code);
+        return e.getClass().getSimpleName();
     }
 
     void workerLoop() {
@@ -306,23 +335,31 @@ public class CaptureService extends Service {
             setStatus("يترجم…");
             try {
                 String text = translateClip(pcm);
+                errorStreak = 0;
                 if (!text.isEmpty() && running && !paused) {
                     history.add(text);
                     while (history.size() > 3) history.removeFirst();
                     showText(text);
                     speak(text);
                 }
-                if (running) setStatus(paused ? "متوقف مؤقتاً" : "يستمع… (" + lastEngine + ")");
+                if (running) setStatus(paused ? "متوقف مؤقتاً" : "يستمع… " + lastEngine);
             } catch (GeminiClient.ApiException e) {
-                showText(e.arabic() + "\n" + lastError);
-                if (e.code == 429) {
-                    try { Thread.sleep(5000); } catch (InterruptedException ignored) { }
-                    queue.clear();
+                errorStreak++;
+                if (e.code == 400 || e.code == 401 || e.code == 403) {
+                    showText(e.arabic());                // real problem with the key: say it clearly
+                } else {
+                    setStatus("الخدمة زحمة، أحاول… " + lastError);
+                    if (errorStreak >= 4) showText("جيميناي زحمة الحين… أكمل أول ما يرد");
                 }
-                if (running) setStatus("يستمع…");
+                if (e.code == 429 || availableModel() == null) {
+                    try { Thread.sleep(4000); } catch (InterruptedException ignored) { }
+                }
+                queue.clear();                           // drop stale clips: stay in sync with the video
             } catch (Exception e) {
-                showText("مشكلة في الاتصال بالإنترنت\n" + lastError);
-                if (running) setStatus("يستمع…");
+                errorStreak++;
+                setStatus("الاتصال بطيء، أحاول… " + lastError);
+                if (errorStreak >= 4) showText("الإنترنت بطيء… أكمل أول ما يرجع");
+                queue.clear();
             }
         }
     }

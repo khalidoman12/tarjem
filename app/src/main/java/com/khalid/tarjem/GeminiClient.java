@@ -18,7 +18,7 @@ import java.util.regex.Pattern;
 public class GeminiClient {
 
     static final String BASE = "https://generativelanguage.googleapis.com/v1beta/";
-    static final String FALLBACK_MODEL = "gemini-2.5-flash";
+    static final String FALLBACK_MODEL = "gemini-flash-latest";
 
     static final String SYSTEM_PROMPT =
             "You are a professional audiovisual translator who writes Arabic subtitles.\n"
@@ -83,7 +83,7 @@ public class GeminiClient {
         }
         ids.sort((a, b) -> Double.compare(score(b), score(a)));
         // Stable, widely available models as a safety net, after the best ones.
-        String[] backups = {"gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite", "gemini-flash-lite-latest"};
+        String[] backups = {"gemini-flash-latest", "gemini-flash-lite-latest"};
         java.util.List<String> out = new java.util.ArrayList<>();
         for (String id : ids) if (!out.contains(id)) out.add(id);
         for (String b : backups) if (!out.contains(b) && (ids.isEmpty() || hasModel(models, b))) out.add(b);
@@ -102,6 +102,7 @@ public class GeminiClient {
     static double score(String id) {
         String l = id.toLowerCase();
         if (!l.startsWith("gemini") || !l.contains("flash")) return -1;
+        if (l.startsWith("gemini-1") || l.startsWith("gemini-2")) return -1;   // retired for new keys
         String[] skip = {"live", "image", "tts", "audio", "embed", "robotics", "omni", "thinking", "learnlm", "8b"};
         for (String s : skip) if (l.contains(s)) return -1;
         double v;
@@ -110,7 +111,7 @@ public class GeminiClient {
         else if (l.equals("gemini-flash-latest")) v = 24;
         else if (l.equals("gemini-flash-lite-latest")) v = 4;
         else return -1;
-        if (l.contains("lite")) v -= 20;
+        if (l.contains("lite")) v -= 4;   // a bit below its full sibling, above older versions
         if (l.contains("preview") || l.contains("exp")) v -= 3;
         return v;
     }
@@ -198,8 +199,8 @@ public class GeminiClient {
     static String http(String method, String url, String key, String body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setRequestMethod(method);
-        c.setConnectTimeout(15000);
-        c.setReadTimeout(45000);
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(body != null && body.length() > 2000 ? 15000 : 20000);
         c.setRequestProperty("x-goog-api-key", key);
         if (body != null) {
             c.setDoOutput(true);

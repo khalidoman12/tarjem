@@ -275,7 +275,7 @@ public class MainActivity extends Activity {
                             working.add(models[i]);
                             report.append("✓ ").append(models[i]).append("\n");
                         } else {
-                            broken.add(models[i]);
+                            if (!err.startsWith("404")) broken.add(models[i]);
                             report.append("✗ ").append(models[i]).append(" — ").append(err).append("\n");
                         }
                     }

@@ -128,8 +128,8 @@ public class GroqClient {
     static String http(String method, String url, String key, byte[] body, String type) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setRequestMethod(method);
-        c.setConnectTimeout(15000);
-        c.setReadTimeout(45000);
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(15000);
         c.setRequestProperty("Authorization", "Bearer " + key);
         if (body != null) {
             c.setDoOutput(true);

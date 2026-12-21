@@ -265,24 +265,25 @@ public class CaptureService extends Service {
                     speak(text);
                 }
             } catch (GeminiClient.ApiException e) {
-                if (e.code == 404 || e.code >= 500) {
+                showText(e.arabic() + "\n" + model + ": " + GeminiClient.detail(e.getMessage()));
+                if (e.code == 503 && failures == 0) {
+                    // Busy is often momentary: wait a little and retry the same model once.
+                    failures++;
+                    try { Thread.sleep(2500); } catch (InterruptedException ignored) { }
+                    queue.offerFirst(pcm);
+                } else if (e.code == 404 || e.code >= 500) {
                     failures++;
                     if (!nextModel()) {
-                        showText(e.arabic());
                         loadModels(true);
+                        failures = 0;
                         try { Thread.sleep(3000); } catch (InterruptedException ignored) { }
-                    } else {
-                        showText(e.arabic());
                     }
                 } else if (e.code == 429) {
-                    showText(e.arabic());
                     if (!nextModel()) {
                         try { Thread.sleep(8000); } catch (InterruptedException ignored) { }
                         model = candidates.get(0);
                     }
                     queue.clear();
-                } else {
-                    showText(e.arabic() + "\n" + shortDetail(e.getMessage()));
                 }
             } catch (Exception e) {
                 showText("مشكلة في الاتصال بالإنترنت");

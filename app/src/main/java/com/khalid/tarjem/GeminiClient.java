@@ -171,6 +171,30 @@ public class GeminiClient {
         return t;
     }
 
+    /** Sends a tiny text request to one model; returns "" when it works, or the error. */
+    public static String ping(String key, String model) {
+        try {
+            JSONObject req = new JSONObject().put("contents", new JSONArray().put(new JSONObject()
+                    .put("role", "user")
+                    .put("parts", new JSONArray().put(new JSONObject().put("text", "Reply with the single word: ok")))));
+            http("POST", BASE + "models/" + model + ":generateContent", key, req.toString());
+            return "";
+        } catch (ApiException e) {
+            return e.code + " " + detail(e.getMessage());
+        } catch (Exception e) {
+            return "network: " + e.getClass().getSimpleName();
+        }
+    }
+
+    static String detail(String body) {
+        try {
+            String m = new JSONObject(body).getJSONObject("error").optString("message");
+            return m.length() > 140 ? m.substring(0, 140) : m;
+        } catch (Exception e) {
+            return body == null ? "" : (body.length() > 140 ? body.substring(0, 140) : body);
+        }
+    }
+
     static String http(String method, String url, String key, String body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setRequestMethod(method);

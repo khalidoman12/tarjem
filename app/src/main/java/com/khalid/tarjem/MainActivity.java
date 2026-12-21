@@ -238,9 +238,28 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             String msg;
             try {
-                String models = GeminiClient.pickModels(key);
-                prefs.edit().putString("models", models).apply();
-                msg = "✓ المفتاح شغّال. النموذج: " + models.split(",")[0];
+                String[] models = GeminiClient.pickModels(key).split(",");
+                StringBuilder report = new StringBuilder();
+                List<String> working = new ArrayList<>(), broken = new ArrayList<>();
+                for (int i = 0; i < models.length && i < 6; i++) {
+                    final String part = "جاري اختبار " + models[i] + "…";
+                    runOnUiThread(() -> status.setText(part));
+                    String err = GeminiClient.ping(key, models[i]);
+                    if (err.isEmpty()) {
+                        working.add(models[i]);
+                        report.append("✓ ").append(models[i]).append("\n");
+                    } else {
+                        broken.add(models[i]);
+                        report.append("✗ ").append(models[i]).append(" — ").append(err).append("\n");
+                    }
+                }
+                for (int i = 6; i < models.length; i++) broken.add(models[i]);
+                List<String> ordered = new ArrayList<>(working);
+                ordered.addAll(broken);
+                prefs.edit().putString("models", String.join(",", ordered)).apply();
+                msg = (working.isEmpty()
+                        ? "✗ ولا نموذج اشتغل. صوّر هالشاشة وأرسلها:\n"
+                        : "✓ المفتاح شغّال، وبيستخدم: " + working.get(0) + "\n") + report;
             } catch (GeminiClient.ApiException e) {
                 msg = "✗ " + e.arabic();
             } catch (Exception e) {

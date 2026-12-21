@@ -114,15 +114,15 @@ public class MainActivity extends Activity {
                 Uri.parse("https://aistudio.google.com/apikey"))));
         root.addView(getKey);
 
-        root.addView(label("🎬 ترجمة أفلام لمقاطع يوتيوب (الأدق، بدون تأخير)", 17, true));
-        TextView filmHint = label("في يوتيوب اضغط «مشاركة» واختر «ترجم (ترجمة كاملة)»، أو الصق الرابط هنا:", 14, false);
+        root.addView(label("🎬 شاهد مع ترجمة داخل التطبيق", 17, true));
+        TextView filmHint = label("الصق رابط يوتيوب (ترجمة كاملة دقيقة) أو رابط أي موقع فيه فيديو (ترجمة مباشرة):", 14, false);
         filmHint.setTextColor(0xFF4B5563);
         root.addView(filmHint);
         EditText linkInput = new EditText(this);
         linkInput.setHint("رابط المقطع");
         linkInput.setSingleLine(true);
         root.addView(linkInput);
-        Button film = bigButton("🎬  شغّل المقطع مع ترجمة كاملة", 0xFFDC2626);
+        Button film = bigButton("🎬  افتح الرابط مع ترجمة", 0xFFDC2626);
         film.setOnClickListener(v -> {
             saveSettings();
             String link = linkInput.getText().toString().trim();
@@ -133,7 +133,9 @@ public class MainActivity extends Activity {
                     if (c != null) link = c.toString();
                 }
             }
-            startActivity(new Intent(this, WatchActivity.class).putExtra("url", link));
+            Intent watch = new Intent(this, WatchActivity.class).putExtra("url", link);
+            boolean yt = WatchActivity.findVideoId(watch) != null;
+            startActivity(yt ? watch : new Intent(this, BrowserActivity.class).putExtra("url", link));
         });
         root.addView(film);
 

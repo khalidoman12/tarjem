@@ -76,7 +76,14 @@ public class WatchActivity extends Activity {
         web.setBackgroundColor(Color.BLACK);
         setContentView(web);
         if (videoId == null) {
-            showMessage("ما لقيت رابط يوتيوب. شارك المقطع من تطبيق يوتيوب واختر «ترجم».");
+            String link = BrowserActivity.findUrl(getIntent());
+            if (link != null) {
+                startActivity(new Intent(this, BrowserActivity.class).putExtra("url", link));
+            } else {
+                showMessage("ما لقيت رابط. شارك المقطع أو الصق رابط الموقع في «ترجم».");
+                return;
+            }
+            finish();
             return;
         }
         if (key.isEmpty()) {
@@ -90,7 +97,7 @@ public class WatchActivity extends Activity {
         ws.setMediaPlaybackRequiresUserGesture(false);
         web.setWebChromeClient(new WebChromeClient());
         web.addJavascriptInterface(new Bridge(), "Android");
-        web.loadDataWithBaseURL(ORIGIN + "/", page(videoId, prefs.getFloat("filmSize", 16f)),
+        web.loadDataWithBaseURL(ORIGIN + "/", page(videoId, prefs.getFloat("filmSize", 16f), prefs.getFloat("filmOffset", 0f)),
                 "text/html", "utf-8", null);
 
         if (dub) {
@@ -125,7 +132,7 @@ public class WatchActivity extends Activity {
 
     // ---------------------------------------------------------------- page
 
-    static String page(String id, float size) {
+    static String page(String id, float size, float off) {
         return "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
                 + "<meta name='referrer' content='strict-origin-when-cross-origin'><style>"
                 + "html,body{margin:0;height:100%;background:#000;overflow:hidden}"
@@ -139,9 +146,10 @@ public class WatchActivity extends Activity {
                 + "#ctl{position:absolute;top:4px;left:6px;display:flex;gap:6px;opacity:.75}"
                 + "#ctl b{color:#fff;background:rgba(0,0,0,.5);font:bold 13px sans-serif;padding:3px 8px;border-radius:6px}"
                 + "</style></head><body><div id='player'></div><div id='sub'></div><div id='st'>يجهّز…</div>"
-                + "<div id='ctl'><b onclick='Android.size(-1)'>A−</b><b onclick='Android.size(1)'>A+</b></div>"
+                + "<div id='ctl'><b onclick='Android.size(-1)'>A−</b><b onclick='Android.size(1)'>A+</b>"
+                + "<b onclick='Android.shift(-1)'>⏪</b><b onclick='Android.shift(1)'>⏩</b></div>"
                 + "<script>"
-                + "var cues=[],player,shown=-1,spoken=-1,durSent=false;"
+                + "var cues=[],player,shown=-1,spoken=-1,durSent=false,off=" + off + ";"
                 + "function onYouTubeIframeAPIReady(){player=new YT.Player('player',{videoId:'" + id + "',"
                 + "playerVars:{playsinline:1,fs:0,rel:0,cc_load_policy:0,iv_load_policy:3,origin:'" + ORIGIN + "'},"
                 + "events:{onReady:function(){Android.ready();},onError:function(e){Android.error(e.data);}}});}"
@@ -150,7 +158,7 @@ public class WatchActivity extends Activity {
                 + "function st(t){document.getElementById('st').textContent=t;}"
                 + "function play(){if(player&&player.playVideo)player.playVideo();}"
                 + "setInterval(function(){if(!player||!player.getCurrentTime)return;var t=player.getCurrentTime()||0;"
-                + "Android.time(t);if(!durSent&&player.getDuration&&player.getDuration()>0){durSent=true;Android.duration(player.getDuration());}"
+                + "Android.time(t);t=t-off;if(!durSent&&player.getDuration&&player.getDuration()>0){durSent=true;Android.duration(player.getDuration());}"
                 + "var idx=-1;for(var i=0;i<cues.length;i++){if(cues[i].s<=t+0.1&&t<cues[i].e)idx=i;}"
                 + "if(idx!==shown){shown=idx;var el=document.getElementById('sub');el.innerHTML='';"
                 + "if(idx>=0){var sp=document.createElement('span');sp.textContent=cues[idx].t;el.appendChild(sp);"
@@ -201,6 +209,15 @@ public class WatchActivity extends Activity {
             float v = Math.max(11f, Math.min(28f, prefs.getFloat("filmSize", 16f) + delta * 1.5f));
             prefs.edit().putFloat("filmSize", v).apply();
             js("fs(" + (int) v + ")");
+        }
+
+        /** Nudge all subtitles earlier/later by a quarter second, if a video's timing feels off. */
+        @JavascriptInterface public void shift(int dir) {
+            float v = prefs.getFloat("filmOffset", 0f) + dir * 0.25f;
+            v = Math.max(-3f, Math.min(3f, v));
+            prefs.edit().putFloat("filmOffset", v).apply();
+            js("off=" + v + ";shown=-2;st(" + JSONObject.quote(v == 0 ? "التوقيت الأصلي" :
+                    (v < 0 ? "الترجمة أبكر " : "الترجمة أبطأ ") + Math.abs(v) + " ثانية") + ")");
         }
 
         @JavascriptInterface public void cue(String text) {
@@ -346,12 +363,15 @@ public class WatchActivity extends Activity {
                 + "subtitles. Never word for word. Use what you see on screen and the surrounding dialogue to resolve meaning.\n"
                 + "- Render idioms, slang, jokes and cultural references by their real meaning.\n"
                 + "- Keep names as pronounced, in Arabic letters.\n"
-                + "- One subtitle = one short sentence or phrase: at most 2 lines of about 40 characters, shown 1 to 7 seconds.\n"
-                + "- Timestamps: ABSOLUTE seconds from the start of the full video (not from the start of this part), "
-                + "accurate to 0.1 s, starting exactly when the words begin and ending when they end.\n"
+                + "- One subtitle = one short sentence or phrase, split at the speaker's natural pauses: "
+                + "at most 2 lines of about 38 characters, normally 1 to 5 seconds, never more than 6.\n"
+                + "- Timing must match the speaker's mouth exactly: \"s\" is the instant the FIRST word is heard, "
+                + "\"e\" is the instant the LAST word ends. Never start early, never run into silence after the speech. "
+                + "Use ABSOLUTE seconds from the start of the full video (not from the start of this part), to 0.1 s.\n"
+                + "- Put the exact original words in \"o\" first, then the Arabic subtitle in \"t\"; time the line by the original words.\n"
                 + "- Do not subtitle music, sound effects or silence. If nobody speaks, return [].\n"
                 + (ctx.isEmpty() ? "" : "- Previous subtitles, for continuity only (do not repeat them):\n" + ctx)
-                + "Return ONLY a JSON array like [{\"s\":12.3,\"e\":15.8,\"t\":\"النص\"}].";
+                + "Return ONLY a JSON array like [{\"s\":12.3,\"e\":15.8,\"o\":\"original words\",\"t\":\"النص\"}].";
     }
 
     int configLevel = 0;   // 0 = full config, 1 = JSON only, 2 = nothing (for models that reject options)
@@ -446,7 +466,19 @@ public class WatchActivity extends Activity {
             if (en - st > 8) en = st + 8;
             out.put(new JSONObject().put("s", st).put("e", en).put("t", line));
         }
-        return out;
+        // Sort, and make each line give way to the next one: no overlaps, no lingering.
+        List<JSONObject> list = new ArrayList<>();
+        for (int i = 0; i < out.length(); i++) list.add(out.getJSONObject(i));
+        list.sort((x, y) -> Double.compare(x.optDouble("s"), y.optDouble("s")));
+        for (int i = 0; i < list.size(); i++) {
+            JSONObject c = list.get(i);
+            double st = c.getDouble("s"), en = c.getDouble("e");
+            if (en - st < 0.8) en = st + 0.8;
+            if (i + 1 < list.size()) en = Math.min(en, list.get(i + 1).getDouble("s") - 0.05);
+            if (en <= st) en = st + 0.5;
+            c.put("e", en);
+        }
+        return new JSONArray(list);
     }
 
     // ---------------------------------------------------------------- cache

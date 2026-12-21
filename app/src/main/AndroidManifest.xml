@@ -12,7 +12,7 @@
         android:label="ترجم"
         android:icon="@android:drawable/ic_btn_speak_now"
         android:supportsRtl="true"
-        android:allowAudioPlaybackCapture="false"
+        android:allowAudioPlaybackCapture="true"
         android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
 
         <activity
@@ -38,6 +38,13 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".BrowserActivity"
+            android:exported="false"
+            android:label="ترجم (متصفح)"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize"
+            android:windowSoftInputMode="adjustResize" />
 
         <service
             android:name=".CaptureService"

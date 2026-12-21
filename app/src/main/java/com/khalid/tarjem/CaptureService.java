@@ -62,6 +62,8 @@ public class CaptureService extends Service {
 
     String key;
     volatile String model;
+    java.util.List<String> candidates = new java.util.ArrayList<>();
+    int failures = 0;
     int chunkSec;
     boolean dub;
     float textSize;
@@ -208,19 +210,33 @@ public class CaptureService extends Service {
         }
     }
 
-    void workerLoop() {
-        if (model == null || model.isEmpty()) {
-            setStatus("يجهّز…");
+    void loadModels(boolean refresh) {
+        String list = prefs.getString("models", "");
+        if (refresh || list.isEmpty()) {
             try {
-                model = GeminiClient.pickModel(key);
+                list = GeminiClient.pickModels(key);
             } catch (GeminiClient.ApiException e) {
                 showText(e.arabic());
-                model = GeminiClient.FALLBACK_MODEL;
-            } catch (Exception e) {
-                model = GeminiClient.FALLBACK_MODEL;
-            }
-            prefs.edit().putString("model", model).apply();
+            } catch (Exception ignored) { }
+            if (list == null || list.isEmpty()) list = GeminiClient.FALLBACK_MODEL;
+            prefs.edit().putString("models", list).apply();
         }
+        candidates = new java.util.ArrayList<>(java.util.Arrays.asList(list.split(",")));
+        model = candidates.get(0);
+    }
+
+    /** Moves to the next candidate model; returns false when every one has been tried. */
+    boolean nextModel() {
+        int i = candidates.indexOf(model);
+        if (i < 0 || i + 1 >= candidates.size()) return false;
+        model = candidates.get(i + 1);
+        setStatus("يجرب " + model);
+        return true;
+    }
+
+    void workerLoop() {
+        setStatus("يجهّز…");
+        loadModels(false);
         setStatus("يستمع…");
         while (running) {
             byte[] pcm;
@@ -233,6 +249,15 @@ public class CaptureService extends Service {
             setStatus("يترجم…");
             try {
                 String text = GeminiClient.translate(key, model, wav(pcm), String.join("\n", history));
+                if (failures > 0) {
+                    failures = 0;
+                    // Remember the model that works, so next time it starts with it.
+                    java.util.List<String> reordered = new java.util.ArrayList<>(candidates);
+                    reordered.remove(model);
+                    reordered.add(0, model);
+                    candidates = reordered;
+                    prefs.edit().putString("models", String.join(",", reordered)).apply();
+                }
                 if (!text.isEmpty() && running && !paused) {
                     history.add(text);
                     while (history.size() > 3) history.removeFirst();
@@ -240,20 +265,38 @@ public class CaptureService extends Service {
                     speak(text);
                 }
             } catch (GeminiClient.ApiException e) {
-                showText(e.arabic());
-                if (e.code == 404) {
-                    try {
-                        model = GeminiClient.pickModel(key);
-                        prefs.edit().putString("model", model).apply();
-                    } catch (Exception ignored) { }
+                if (e.code == 404 || e.code >= 500) {
+                    failures++;
+                    if (!nextModel()) {
+                        showText(e.arabic());
+                        loadModels(true);
+                        try { Thread.sleep(3000); } catch (InterruptedException ignored) { }
+                    } else {
+                        showText(e.arabic());
+                    }
                 } else if (e.code == 429) {
-                    try { Thread.sleep(8000); } catch (InterruptedException ignored) { }
+                    showText(e.arabic());
+                    if (!nextModel()) {
+                        try { Thread.sleep(8000); } catch (InterruptedException ignored) { }
+                        model = candidates.get(0);
+                    }
                     queue.clear();
+                } else {
+                    showText(e.arabic() + "\n" + shortDetail(e.getMessage()));
                 }
             } catch (Exception e) {
                 showText("مشكلة في الاتصال بالإنترنت");
             }
             if (running) setStatus(paused ? "متوقف مؤقتاً" : "يستمع…");
+        }
+    }
+
+    static String shortDetail(String body) {
+        try {
+            String m = new org.json.JSONObject(body).getJSONObject("error").optString("message");
+            return m.length() > 120 ? m.substring(0, 120) : m;
+        } catch (Exception e) {
+            return "";
         }
     }
 

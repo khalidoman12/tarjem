@@ -238,9 +238,9 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             String msg;
             try {
-                String model = GeminiClient.pickModel(key);
-                prefs.edit().putString("model", model).apply();
-                msg = "✓ المفتاح شغّال. النموذج: " + model;
+                String models = GeminiClient.pickModels(key);
+                prefs.edit().putString("models", models).apply();
+                msg = "✓ المفتاح شغّال. النموذج: " + models.split(",")[0];
             } catch (GeminiClient.ApiException e) {
                 msg = "✗ " + e.arabic();
             } catch (Exception e) {

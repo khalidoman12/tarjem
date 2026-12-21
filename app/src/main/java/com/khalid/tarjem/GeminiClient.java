@@ -56,48 +56,61 @@ public class GeminiClient {
                 case 404: return "النموذج غير متوفر، جاري اختيار غيره…";
                 case 429: return "وصلت للحد المجاني مؤقتاً… انتظر دقيقة";
                 default:
-                    if (code >= 500) return "خدمة جيميناي مشغولة… نكمل بعد لحظة";
+                    if (code >= 500) return "خدمة جيميناي مشغولة (" + code + ")… أجرّب نموذج ثاني";
                     return "خطأ من جيميناي (" + code + ")";
             }
         }
     }
 
-    /** Lists the models this key can use and picks the best general "flash" model. */
-    public static String pickModel(String key) throws Exception {
+    /** Lists the models this key can use, best first: a ranked comma-separated list of candidates. */
+    public static String pickModels(String key) throws Exception {
         String body = http("GET", BASE + "models?pageSize=1000", key, null);
         JSONArray models = new JSONObject(body).optJSONArray("models");
-        if (models == null) return FALLBACK_MODEL;
-        String best = null;
-        double bestScore = -1;
-        for (int i = 0; i < models.length(); i++) {
-            JSONObject m = models.getJSONObject(i);
-            String id = m.optString("name").replace("models/", "");
-            JSONArray methods = m.optJSONArray("supportedGenerationMethods");
-            boolean canGenerate = false;
-            if (methods != null) {
-                for (int j = 0; j < methods.length(); j++) {
-                    if ("generateContent".equals(methods.optString(j))) canGenerate = true;
+        java.util.List<String> ids = new java.util.ArrayList<>();
+        if (models != null) {
+            for (int i = 0; i < models.length(); i++) {
+                JSONObject m = models.getJSONObject(i);
+                String id = m.optString("name").replace("models/", "");
+                JSONArray methods = m.optJSONArray("supportedGenerationMethods");
+                boolean ok = false;
+                if (methods != null) {
+                    for (int j = 0; j < methods.length(); j++) {
+                        if ("generateContent".equals(methods.optString(j))) ok = true;
+                    }
                 }
-            }
-            if (!canGenerate) continue;
-            if (id.equals("gemini-flash-latest")) return id;
-            double s = score(id);
-            if (s > bestScore) {
-                bestScore = s;
-                best = id;
+                if (ok && score(id) >= 0) ids.add(id);
             }
         }
-        return best != null ? best : FALLBACK_MODEL;
+        ids.sort((a, b) -> Double.compare(score(b), score(a)));
+        // Stable, widely available models as a safety net, after the best ones.
+        String[] backups = {"gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite", "gemini-flash-lite-latest"};
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (String id : ids) if (!out.contains(id)) out.add(id);
+        for (String b : backups) if (!out.contains(b) && (ids.isEmpty() || hasModel(models, b))) out.add(b);
+        if (out.isEmpty()) out.add(FALLBACK_MODEL);
+        return String.join(",", out);
+    }
+
+    static boolean hasModel(JSONArray models, String id) {
+        if (models == null) return false;
+        for (int i = 0; i < models.length(); i++) {
+            if (("models/" + id).equals(models.optJSONObject(i).optString("name"))) return true;
+        }
+        return false;
     }
 
     static double score(String id) {
         String l = id.toLowerCase();
         if (!l.startsWith("gemini") || !l.contains("flash")) return -1;
-        String[] skip = {"lite", "live", "image", "tts", "audio", "embed", "robotics", "omni", "thinking", "learnlm", "8b"};
+        String[] skip = {"live", "image", "tts", "audio", "embed", "robotics", "omni", "thinking", "learnlm", "8b"};
         for (String s : skip) if (l.contains(s)) return -1;
+        double v;
         Matcher m = Pattern.compile("gemini-(\\d+(?:\\.\\d+)?)").matcher(l);
-        if (!m.find()) return -1;
-        double v = Double.parseDouble(m.group(1)) * 10;
+        if (m.find()) v = Double.parseDouble(m.group(1)) * 10;
+        else if (l.equals("gemini-flash-latest")) v = 24;
+        else if (l.equals("gemini-flash-lite-latest")) v = 4;
+        else return -1;
+        if (l.contains("lite")) v -= 20;
         if (l.contains("preview") || l.contains("exp")) v -= 3;
         return v;
     }
@@ -131,7 +144,7 @@ public class GeminiClient {
         try {
             resp = http("POST", BASE + "models/" + model + ":generateContent", key, req.toString());
         } catch (ApiException e) {
-            if (e.code == 400 && withConfig && !e.getMessage().contains("API key")) {
+            if ((e.code == 400 || e.code >= 500) && withConfig && !e.getMessage().contains("API key")) {
                 sendGenerationConfig = false;
                 return translate(key, model, wav, context);
             }

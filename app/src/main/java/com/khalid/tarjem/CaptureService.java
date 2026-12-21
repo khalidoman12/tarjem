@@ -64,6 +64,9 @@ public class CaptureService extends Service {
     volatile String model;
     java.util.List<String> candidates = new java.util.ArrayList<>();
     int failures = 0;
+    String groqKey = "";
+    volatile String lastEngine = "";
+    volatile String lastError = "";
     int chunkSec;
     boolean dub;
     float textSize;
@@ -122,8 +125,10 @@ public class CaptureService extends Service {
 
         prefs = getSharedPreferences("tarjem", MODE_PRIVATE);
         key = prefs.getString("key", "");
+        groqKey = prefs.getString("groqKey", "");
         model = prefs.getString("model", "");
-        chunkSec = prefs.getInt("chunk", 9);
+        chunkSec = prefs.getInt("chunk", 3);
+        if (chunkSec > 6) chunkSec = 3;
         dub = prefs.getBoolean("dub", false);
         textSize = prefs.getFloat("textSize", 20f);
 
@@ -175,7 +180,7 @@ public class CaptureService extends Service {
         int blocks = 0, quietRun = 0;
         boolean speech = false;
         int minBlocks = chunkSec * 10;
-        int maxBlocks = (chunkSec + 4) * 10;
+        int maxBlocks = (chunkSec + 3) * 10;
         while (running) {
             AudioRecord r = recorder;
             if (r == null) break;
@@ -199,7 +204,7 @@ public class CaptureService extends Service {
             blocks++;
             if (rms > 250) { speech = true; quietRun = 0; } else { quietRun++; }
 
-            boolean cut = (blocks >= minBlocks && quietRun >= 3) || blocks >= maxBlocks;
+            boolean cut = (blocks >= minBlocks && quietRun >= 2) || blocks >= maxBlocks;
             if (cut) {
                 if (speech) {
                     while (queue.size() >= 2) queue.pollFirst();
@@ -222,6 +227,7 @@ public class CaptureService extends Service {
             prefs.edit().putString("models", list).apply();
         }
         candidates = new java.util.ArrayList<>(java.util.Arrays.asList(list.split(",")));
+        if (candidates.isEmpty()) candidates.add(GeminiClient.FALLBACK_MODEL);
         model = candidates.get(0);
     }
 
@@ -234,9 +240,60 @@ public class CaptureService extends Service {
         return true;
     }
 
+    /** Gemini first (or Groq first if chosen); whichever fails, the other one takes the clip. */
+    String translateClip(byte[] pcm) throws Exception {
+        byte[] wav = wav(pcm);
+        String ctx = String.join("\n", history);
+        boolean groqFirst = !"gemini".equals(prefs.getString("engine", "groq"));
+        boolean hasGemini = !key.isEmpty(), hasGroq = !groqKey.isEmpty();
+        Exception last = null;
+        for (int round = 0; round < 2; round++) {
+            boolean useGroq = (round == 0) == groqFirst;
+            if (useGroq ? !hasGroq : !hasGemini) continue;
+            try {
+                if (useGroq) {
+                    String t = GroqClient.translate(groqKey, wav, ctx);
+                    lastEngine = "Groq";
+                    return t;
+                } else {
+                    String t = GeminiClient.translate(key, model, wav, ctx);
+                    lastEngine = "Gemini";
+                    if (failures > 0) {
+                        failures = 0;
+                        java.util.List<String> reordered = new java.util.ArrayList<>(candidates);
+                        reordered.remove(model);
+                        reordered.add(0, model);
+                        candidates = reordered;
+                        prefs.edit().putString("models", String.join(",", reordered)).apply();
+                    }
+                    return t;
+                }
+            } catch (GeminiClient.ApiException e) {
+                last = e;
+                lastError = (useGroq ? "Groq" : model) + " " + e.code + ": " + GeminiClient.detail(e.getMessage());
+                if (!useGroq && (e.code == 404 || e.code >= 500 || e.code == 429)) {
+                    failures++;
+                    if (!nextModel()) {
+                        model = candidates.get(0);
+                        failures = 0;
+                    }
+                }
+            } catch (Exception e) {
+                last = e;
+                lastError = (useGroq ? "Groq" : "Gemini") + ": " + e.getClass().getSimpleName();
+            }
+        }
+        if (last == null) throw new IllegalStateException("no key");
+        throw last;
+    }
+
     void workerLoop() {
         setStatus("يجهّز…");
-        loadModels(false);
+        if (!key.isEmpty()) loadModels(false);
+        if (key.isEmpty() && groqKey.isEmpty()) {
+            showText("حط مفتاح جيميناي أو Groq في التطبيق أول");
+            return;
+        }
         setStatus("يستمع…");
         while (running) {
             byte[] pcm;
@@ -248,47 +305,25 @@ public class CaptureService extends Service {
             if (pcm == null || paused) continue;
             setStatus("يترجم…");
             try {
-                String text = GeminiClient.translate(key, model, wav(pcm), String.join("\n", history));
-                if (failures > 0) {
-                    failures = 0;
-                    // Remember the model that works, so next time it starts with it.
-                    java.util.List<String> reordered = new java.util.ArrayList<>(candidates);
-                    reordered.remove(model);
-                    reordered.add(0, model);
-                    candidates = reordered;
-                    prefs.edit().putString("models", String.join(",", reordered)).apply();
-                }
+                String text = translateClip(pcm);
                 if (!text.isEmpty() && running && !paused) {
                     history.add(text);
                     while (history.size() > 3) history.removeFirst();
                     showText(text);
                     speak(text);
                 }
+                if (running) setStatus(paused ? "متوقف مؤقتاً" : "يستمع… (" + lastEngine + ")");
             } catch (GeminiClient.ApiException e) {
-                showText(e.arabic() + "\n" + model + ": " + GeminiClient.detail(e.getMessage()));
-                if (e.code == 503 && failures == 0) {
-                    // Busy is often momentary: wait a little and retry the same model once.
-                    failures++;
-                    try { Thread.sleep(2500); } catch (InterruptedException ignored) { }
-                    queue.offerFirst(pcm);
-                } else if (e.code == 404 || e.code >= 500) {
-                    failures++;
-                    if (!nextModel()) {
-                        loadModels(true);
-                        failures = 0;
-                        try { Thread.sleep(3000); } catch (InterruptedException ignored) { }
-                    }
-                } else if (e.code == 429) {
-                    if (!nextModel()) {
-                        try { Thread.sleep(8000); } catch (InterruptedException ignored) { }
-                        model = candidates.get(0);
-                    }
+                showText(e.arabic() + "\n" + lastError);
+                if (e.code == 429) {
+                    try { Thread.sleep(5000); } catch (InterruptedException ignored) { }
                     queue.clear();
                 }
+                if (running) setStatus("يستمع…");
             } catch (Exception e) {
-                showText("مشكلة في الاتصال بالإنترنت");
+                showText("مشكلة في الاتصال بالإنترنت\n" + lastError);
+                if (running) setStatus("يستمع…");
             }
-            if (running) setStatus(paused ? "متوقف مؤقتاً" : "يستمع…");
         }
     }
 
@@ -496,7 +531,7 @@ public class CaptureService extends Service {
             subText.setText(t);
             subText.setVisibility(View.VISIBLE);
             main.removeCallbacks(clearText);
-            main.postDelayed(clearText, 9000);
+            main.postDelayed(clearText, 6000);
         });
     }
 

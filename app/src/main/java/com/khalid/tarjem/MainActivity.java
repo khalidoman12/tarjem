@@ -35,7 +35,8 @@ public class MainActivity extends Activity {
     static final int REQ_CAPTURE = 2;
 
     SharedPreferences prefs;
-    EditText keyInput;
+    EditText keyInput, groqInput;
+    RadioGroup engineGroup;
     RadioGroup modeGroup, speedGroup;
     TextView status;
 
@@ -111,6 +112,26 @@ public class MainActivity extends Activity {
                 Uri.parse("https://aistudio.google.com/apikey"))));
         root.addView(getKey);
 
+        root.addView(label("مفتاح Groq (مجاني، الأسرع)", 17, true));
+        groqInput = new EditText(this);
+        groqInput.setHint("الصق مفتاح Groq هنا");
+        groqInput.setSingleLine(true);
+        groqInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        groqInput.setText(prefs.getString("groqKey", ""));
+        root.addView(groqInput);
+        TextView getGroq = label("خذ مفتاح Groq مجاناً بدون بطاقة من هنا", 14, false);
+        getGroq.setTextColor(0xFF2563EB);
+        getGroq.setOnClickListener(v -> startActivity(new Intent(Intent.ACTION_VIEW,
+                Uri.parse("https://console.groq.com/keys"))));
+        root.addView(getGroq);
+
+        root.addView(label("المحرك الأساسي", 17, true));
+        engineGroup = new RadioGroup(this);
+        engineGroup.addView(radio("Groq أول (أسرع، أنصح فيه)", 202));
+        engineGroup.addView(radio("جيميناي أول", 201));
+        engineGroup.check("gemini".equals(prefs.getString("engine", "groq")) ? 201 : 202);
+        root.addView(engineGroup);
+
         root.addView(label("طريقة الترجمة", 17, true));
         modeGroup = new RadioGroup(this);
         modeGroup.addView(radio("ترجمة مكتوبة فقط", 101));
@@ -120,10 +141,12 @@ public class MainActivity extends Activity {
 
         root.addView(label("السرعة أو الدقة", 17, true));
         speedGroup = new RadioGroup(this);
-        speedGroup.addView(radio("أسرع (جمل قصيرة)", 4));
-        speedGroup.addView(radio("متوازن", 6));
-        speedGroup.addView(radio("أدق (أنصح فيه، تأخير أكثر شوي)", 9));
-        speedGroup.check(prefs.getInt("chunk", 9));
+        speedGroup.addView(radio("فوري (أسرع شي)", 2));
+        speedGroup.addView(radio("سريع ودقيق (أنصح فيه)", 3));
+        speedGroup.addView(radio("أدق (جمل أطول، تأخير أكثر)", 6));
+        int chunk = prefs.getInt("chunk", 3);
+        if (chunk != 2 && chunk != 3 && chunk != 6) chunk = 3;
+        speedGroup.check(chunk);
         root.addView(speedGroup);
 
         Button start = bigButton("▶  تشغيل الترجمة العائمة", 0xFF2563EB);
@@ -159,15 +182,17 @@ public class MainActivity extends Activity {
     void saveSettings() {
         prefs.edit()
                 .putString("key", keyInput.getText().toString().trim())
+                .putString("groqKey", groqInput.getText().toString().trim())
+                .putString("engine", engineGroup.getCheckedRadioButtonId() == 202 ? "groq" : "gemini")
                 .putBoolean("dub", modeGroup.getCheckedRadioButtonId() == 102)
-                .putInt("chunk", speedGroup.getCheckedRadioButtonId() > 0 ? speedGroup.getCheckedRadioButtonId() : 9)
+                .putInt("chunk", speedGroup.getCheckedRadioButtonId() > 0 ? speedGroup.getCheckedRadioButtonId() : 3)
                 .apply();
     }
 
     void startFlow() {
         saveSettings();
-        if (prefs.getString("key", "").isEmpty()) {
-            status.setText("حط مفتاح جيميناي أول.");
+        if (prefs.getString("key", "").isEmpty() && prefs.getString("groqKey", "").isEmpty()) {
+            status.setText("حط مفتاح جيميناي أو Groq أول.");
             return;
         }
         if (!Settings.canDrawOverlays(this)) {
@@ -230,42 +255,49 @@ public class MainActivity extends Activity {
     void testKey() {
         saveSettings();
         String key = prefs.getString("key", "");
-        if (key.isEmpty()) {
-            status.setText("حط مفتاح جيميناي أول.");
+        String groq = prefs.getString("groqKey", "");
+        if (key.isEmpty() && groq.isEmpty()) {
+            status.setText("حط مفتاح جيميناي أو Groq أول.");
             return;
         }
         status.setText("جاري الاختبار…");
         new Thread(() -> {
-            String msg;
-            try {
-                String[] models = GeminiClient.pickModels(key).split(",");
-                StringBuilder report = new StringBuilder();
-                List<String> working = new ArrayList<>(), broken = new ArrayList<>();
-                for (int i = 0; i < models.length && i < 6; i++) {
-                    final String part = "جاري اختبار " + models[i] + "…";
-                    runOnUiThread(() -> status.setText(part));
-                    String err = GeminiClient.ping(key, models[i]);
-                    if (err.isEmpty()) {
-                        working.add(models[i]);
-                        report.append("✓ ").append(models[i]).append("\n");
-                    } else {
-                        broken.add(models[i]);
-                        report.append("✗ ").append(models[i]).append(" — ").append(err).append("\n");
+            StringBuilder report = new StringBuilder();
+            if (!key.isEmpty()) {
+                try {
+                    String[] models = GeminiClient.pickModels(key).split(",");
+                    List<String> working = new ArrayList<>(), broken = new ArrayList<>();
+                    for (int i = 0; i < models.length && i < 6; i++) {
+                        final String part = "جاري اختبار " + models[i] + "…";
+                        runOnUiThread(() -> status.setText(part));
+                        String err = GeminiClient.ping(key, models[i]);
+                        if (err.isEmpty()) {
+                            working.add(models[i]);
+                            report.append("✓ ").append(models[i]).append("\n");
+                        } else {
+                            broken.add(models[i]);
+                            report.append("✗ ").append(models[i]).append(" — ").append(err).append("\n");
+                        }
                     }
+                    for (int i = 6; i < models.length; i++) broken.add(models[i]);
+                    List<String> ordered = new ArrayList<>(working);
+                    ordered.addAll(broken);
+                    prefs.edit().putString("models", String.join(",", ordered)).apply();
+                    report.insert(0, working.isEmpty() ? "جيميناي: ولا نموذج اشتغل\n" : "جيميناي شغّال ✓\n");
+                } catch (GeminiClient.ApiException e) {
+                    report.append("جيميناي ✗ ").append(e.arabic()).append("\n");
+                } catch (Exception e) {
+                    report.append("جيميناي ✗ تأكد من الإنترنت\n");
                 }
-                for (int i = 6; i < models.length; i++) broken.add(models[i]);
-                List<String> ordered = new ArrayList<>(working);
-                ordered.addAll(broken);
-                prefs.edit().putString("models", String.join(",", ordered)).apply();
-                msg = (working.isEmpty()
-                        ? "✗ ولا نموذج اشتغل. صوّر هالشاشة وأرسلها:\n"
-                        : "✓ المفتاح شغّال، وبيستخدم: " + working.get(0) + "\n") + report;
-            } catch (GeminiClient.ApiException e) {
-                msg = "✗ " + e.arabic();
-            } catch (Exception e) {
-                msg = "✗ تأكد من الإنترنت";
             }
-            final String m = msg;
+            if (!groq.isEmpty()) {
+                runOnUiThread(() -> status.setText("جاري اختبار Groq…"));
+                String err = GroqClient.ping(groq);
+                report.append(err.isEmpty()
+                        ? "\nGroq شغّال ✓ (" + GroqClient.chatModel + ")\n"
+                        : "\nGroq ✗ " + err + "\n");
+            }
+            final String m = report.toString();
             runOnUiThread(() -> status.setText(m));
         }).start();
     }

@@ -90,7 +90,7 @@ public class WatchActivity extends Activity {
         ws.setMediaPlaybackRequiresUserGesture(false);
         web.setWebChromeClient(new WebChromeClient());
         web.addJavascriptInterface(new Bridge(), "Android");
-        web.loadDataWithBaseURL(ORIGIN + "/", page(videoId, prefs.getFloat("textSize", 20f)),
+        web.loadDataWithBaseURL(ORIGIN + "/", page(videoId, prefs.getFloat("filmSize", 16f)),
                 "text/html", "utf-8", null);
 
         if (dub) {
@@ -130,19 +130,23 @@ public class WatchActivity extends Activity {
                 + "<meta name='referrer' content='strict-origin-when-cross-origin'><style>"
                 + "html,body{margin:0;height:100%;background:#000;overflow:hidden}"
                 + "#player{position:absolute;top:0;left:0;width:100%;height:100%}"
-                + "#sub{position:absolute;left:4%;right:4%;bottom:10%;text-align:center;direction:rtl;pointer-events:none}"
-                + "#sub span{background:rgba(0,0,0,.68);color:#fff;font-weight:bold;font-family:sans-serif;"
-                + "font-size:" + (int) size + "px;line-height:1.55;padding:3px 10px;border-radius:8px;"
-                + "-webkit-box-decoration-break:clone;box-decoration-break:clone;text-shadow:0 1px 3px #000}"
-                + "#st{position:absolute;top:6px;left:10px;right:10px;color:#9be89b;font:13px sans-serif;"
+                + "#sub{position:absolute;left:0;right:0;bottom:7%;text-align:center;direction:rtl;pointer-events:none}"
+                + "#sub span{display:inline-block;max-width:78%;background:rgba(0,0,0,.55);color:#fff;font-weight:600;"
+                + "font-family:sans-serif;font-size:" + (int) size + "px;line-height:1.4;padding:2px 9px;border-radius:6px;"
+                + "text-shadow:0 1px 2px #000}"
+                + "#st{position:absolute;top:6px;right:10px;left:90px;color:#9be89b;font:12px sans-serif;"
                 + "direction:rtl;text-align:right;pointer-events:none;text-shadow:0 1px 2px #000}"
+                + "#ctl{position:absolute;top:4px;left:6px;display:flex;gap:6px;opacity:.75}"
+                + "#ctl b{color:#fff;background:rgba(0,0,0,.5);font:bold 13px sans-serif;padding:3px 8px;border-radius:6px}"
                 + "</style></head><body><div id='player'></div><div id='sub'></div><div id='st'>يجهّز…</div>"
+                + "<div id='ctl'><b onclick='Android.size(-1)'>A−</b><b onclick='Android.size(1)'>A+</b></div>"
                 + "<script>"
                 + "var cues=[],player,shown=-1,spoken=-1,durSent=false;"
                 + "function onYouTubeIframeAPIReady(){player=new YT.Player('player',{videoId:'" + id + "',"
                 + "playerVars:{playsinline:1,fs:0,rel:0,cc_load_policy:0,iv_load_policy:3,origin:'" + ORIGIN + "'},"
                 + "events:{onReady:function(){Android.ready();},onError:function(e){Android.error(e.data);}}});}"
                 + "function addCues(a){cues=cues.concat(a);cues.sort(function(x,y){return x.s-y.s});shown=-2;}"
+                + "function fs(px){var r=document.styleSheets[0].cssRules;for(var i=0;i<r.length;i++){if(r[i].selectorText=='#sub span')r[i].style.fontSize=px+'px';}}"
                 + "function st(t){document.getElementById('st').textContent=t;}"
                 + "function play(){if(player&&player.playVideo)player.playVideo();}"
                 + "setInterval(function(){if(!player||!player.getCurrentTime)return;var t=player.getCurrentTime()||0;"
@@ -191,6 +195,12 @@ public class WatchActivity extends Activity {
             } else {
                 status("يوتيوب رفض تشغيل المقطع (" + code + ")");
             }
+        }
+
+        @JavascriptInterface public void size(int delta) {
+            float v = Math.max(11f, Math.min(28f, prefs.getFloat("filmSize", 16f) + delta * 1.5f));
+            prefs.edit().putFloat("filmSize", v).apply();
+            js("fs(" + (int) v + ")");
         }
 
         @JavascriptInterface public void cue(String text) {

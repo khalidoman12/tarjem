@@ -136,7 +136,7 @@ public class CaptureService extends Service {
         chunkSec = prefs.getInt("chunk", 3);
         if (chunkSec > 6) chunkSec = 3;
         dub = prefs.getBoolean("dub", false);
-        textSize = prefs.getFloat("textSize", 20f);
+        textSize = prefs.getFloat("subSize", 15f);
 
         setupOverlay();
         if (dub) setupTts();
@@ -528,9 +528,10 @@ public class CaptureService extends Service {
         TextView b = new TextView(this);
         b.setText(label);
         b.setTextColor(Color.WHITE);
-        b.setTextSize(15);
+        b.setTextSize(12);
         b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setPadding(dp(10), dp(2), dp(10), dp(2));
+        b.setAlpha(0.8f);
+        b.setPadding(dp(7), dp(1), dp(7), dp(1));
         b.setClickable(true);
         return b;
     }
@@ -539,15 +540,16 @@ public class CaptureService extends Service {
         wm = getSystemService(WindowManager.class);
 
         overlay = new FrameLayout(this);
-        overlay.setPadding(dp(12), 0, dp(12), 0);
+        int side = getResources().getDisplayMetrics().widthPixels / 10;
+        overlay.setPadding(side, 0, side, 0);
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xB3000000);
-        bg.setCornerRadius(dp(16));
+        bg.setColor(0x99000000);
+        bg.setCornerRadius(dp(10));
         box.setBackground(bg);
-        box.setPadding(dp(10), dp(4), dp(10), dp(8));
+        box.setPadding(dp(8), dp(2), dp(8), dp(4));
 
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
@@ -557,7 +559,7 @@ public class CaptureService extends Service {
         statusText = new TextView(this);
         statusText.setText("● يجهّز…");
         statusText.setTextColor(0xFF9BE89B);
-        statusText.setTextSize(12);
+        statusText.setTextSize(10);
         bar.addView(statusText, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
 
         TextView smaller = button("A−");
@@ -572,11 +574,12 @@ public class CaptureService extends Service {
         subText = new TextView(this);
         subText.setTextColor(Color.WHITE);
         subText.setTextSize(textSize);
-        subText.setTypeface(Typeface.DEFAULT_BOLD);
+        subText.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         subText.setGravity(Gravity.CENTER);
         subText.setTextDirection(View.TEXT_DIRECTION_RTL);
         subText.setShadowLayer(4, 0, 2, Color.BLACK);
-        subText.setLineSpacing(0, 1.15f);
+        subText.setLineSpacing(0, 1.05f);
+        subText.setMaxLines(3);
         subText.setPadding(0, dp(2), 0, dp(2));
         subText.setText("جاهز… شغّل أي مقطع");
 
@@ -585,8 +588,8 @@ public class CaptureService extends Service {
         overlay.addView(box, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
 
-        smaller.setOnClickListener(v -> changeSize(-2));
-        bigger.setOnClickListener(v -> changeSize(2));
+        smaller.setOnClickListener(v -> changeSize(-1));
+        bigger.setOnClickListener(v -> changeSize(1));
         pauseBtn.setOnClickListener(v -> togglePause());
         close.setOnClickListener(v -> stopAll());
 
@@ -627,9 +630,9 @@ public class CaptureService extends Service {
     }
 
     void changeSize(int delta) {
-        textSize = Math.max(14, Math.min(36, textSize + delta));
+        textSize = Math.max(11, Math.min(30, textSize + delta));
         subText.setTextSize(textSize);
-        prefs.edit().putFloat("textSize", textSize).apply();
+        prefs.edit().putFloat("subSize", textSize).apply();
     }
 
     void togglePause() {

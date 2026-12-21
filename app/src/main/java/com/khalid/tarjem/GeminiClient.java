@@ -1,0 +1,189 @@
+package com.khalid.tarjem;
+
+import android.util.Base64;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/** Talks to the Gemini API: picks a model and translates short audio clips into Arabic. */
+public class GeminiClient {
+
+    static final String BASE = "https://generativelanguage.googleapis.com/v1beta/";
+    static final String FALLBACK_MODEL = "gemini-2.5-flash";
+
+    static final String SYSTEM_PROMPT =
+            "You are a professional audiovisual translator who writes Arabic subtitles.\n"
+            + "You receive a short audio clip captured from a video playing on a phone.\n"
+            + "Detect the spoken language automatically (any language, accent or dialect).\n"
+            + "Translate what is said into natural, fluent Arabic that carries the exact meaning, "
+            + "tone and intent of the speaker. Never translate word for word.\n"
+            + "Render idioms, slang, jokes and cultural references by their true meaning, "
+            + "the way a skilled human subtitler would.\n"
+            + "Keep personal names and brand names as they are pronounced, written in Arabic letters.\n"
+            + "The clip may start or end in the middle of a sentence: translate the fragment naturally.\n"
+            + "If the speech is already Arabic, write it out clearly in Arabic.\n"
+            + "If there are song lyrics, translate their meaning.\n"
+            + "If there is no intelligible speech (only music, noise or silence), output exactly: -\n"
+            + "Output only the Arabic subtitle text: no quotes, no notes, no explanations, "
+            + "no transliteration. Keep it short and easy to read (at most two lines).";
+
+    /** Some models reject thinkingConfig; after one rejection we stop sending it. */
+    static volatile boolean sendGenerationConfig = true;
+
+    public static class ApiException extends Exception {
+        final int code;
+
+        ApiException(int code, String body) {
+            super(body);
+            this.code = code;
+        }
+
+        String arabic() {
+            String m = String.valueOf(getMessage());
+            if (m.contains("API key not valid") || m.contains("API_KEY_INVALID")) return "مفتاح جيميناي غير صحيح";
+            switch (code) {
+                case 401:
+                case 403: return "المفتاح غير صحيح أو غير مفعّل";
+                case 404: return "النموذج غير متوفر، جاري اختيار غيره…";
+                case 429: return "وصلت للحد المجاني مؤقتاً… انتظر دقيقة";
+                default:
+                    if (code >= 500) return "خدمة جيميناي مشغولة… نكمل بعد لحظة";
+                    return "خطأ من جيميناي (" + code + ")";
+            }
+        }
+    }
+
+    /** Lists the models this key can use and picks the best general "flash" model. */
+    public static String pickModel(String key) throws Exception {
+        String body = http("GET", BASE + "models?pageSize=1000", key, null);
+        JSONArray models = new JSONObject(body).optJSONArray("models");
+        if (models == null) return FALLBACK_MODEL;
+        String best = null;
+        double bestScore = -1;
+        for (int i = 0; i < models.length(); i++) {
+            JSONObject m = models.getJSONObject(i);
+            String id = m.optString("name").replace("models/", "");
+            JSONArray methods = m.optJSONArray("supportedGenerationMethods");
+            boolean canGenerate = false;
+            if (methods != null) {
+                for (int j = 0; j < methods.length(); j++) {
+                    if ("generateContent".equals(methods.optString(j))) canGenerate = true;
+                }
+            }
+            if (!canGenerate) continue;
+            if (id.equals("gemini-flash-latest")) return id;
+            double s = score(id);
+            if (s > bestScore) {
+                bestScore = s;
+                best = id;
+            }
+        }
+        return best != null ? best : FALLBACK_MODEL;
+    }
+
+    static double score(String id) {
+        String l = id.toLowerCase();
+        if (!l.startsWith("gemini") || !l.contains("flash")) return -1;
+        String[] skip = {"lite", "live", "image", "tts", "audio", "embed", "robotics", "omni", "thinking", "learnlm", "8b"};
+        for (String s : skip) if (l.contains(s)) return -1;
+        Matcher m = Pattern.compile("gemini-(\\d+(?:\\.\\d+)?)").matcher(l);
+        if (!m.find()) return -1;
+        double v = Double.parseDouble(m.group(1)) * 10;
+        if (l.contains("preview") || l.contains("exp")) v -= 3;
+        return v;
+    }
+
+    /** Sends one WAV clip and returns the Arabic subtitle, or "" when there was no speech. */
+    public static String translate(String key, String model, byte[] wav, String context) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("systemInstruction", new JSONObject()
+                .put("parts", new JSONArray().put(new JSONObject().put("text", SYSTEM_PROMPT))));
+
+        String userText = context.isEmpty()
+                ? "Translate this clip into Arabic subtitles."
+                : "Previous subtitles, for context only (do not repeat them):\n" + context
+                  + "\n\nTranslate this new clip into Arabic subtitles.";
+        JSONArray parts = new JSONArray()
+                .put(new JSONObject().put("text", userText))
+                .put(new JSONObject().put("inlineData", new JSONObject()
+                        .put("mimeType", "audio/wav")
+                        .put("data", Base64.encodeToString(wav, Base64.NO_WRAP))));
+        req.put("contents", new JSONArray().put(new JSONObject().put("role", "user").put("parts", parts)));
+
+        boolean withConfig = sendGenerationConfig;
+        if (withConfig) {
+            JSONObject thinking = model.contains("2.5")
+                    ? new JSONObject().put("thinkingBudget", 0)
+                    : new JSONObject().put("thinkingLevel", "low");
+            req.put("generationConfig", new JSONObject().put("thinkingConfig", thinking));
+        }
+
+        String resp;
+        try {
+            resp = http("POST", BASE + "models/" + model + ":generateContent", key, req.toString());
+        } catch (ApiException e) {
+            if (e.code == 400 && withConfig && !e.getMessage().contains("API key")) {
+                sendGenerationConfig = false;
+                return translate(key, model, wav, context);
+            }
+            throw e;
+        }
+
+        JSONArray cands = new JSONObject(resp).optJSONArray("candidates");
+        if (cands == null || cands.length() == 0) return "";
+        JSONObject content = cands.getJSONObject(0).optJSONObject("content");
+        if (content == null) return "";
+        JSONArray outParts = content.optJSONArray("parts");
+        if (outParts == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < outParts.length(); i++) {
+            JSONObject p = outParts.getJSONObject(i);
+            if (p.optBoolean("thought", false)) continue;
+            sb.append(p.optString("text", ""));
+        }
+        String t = sb.toString().trim();
+        if (t.length() >= 2 && (t.startsWith("\"") || t.startsWith("«")) && (t.endsWith("\"") || t.endsWith("»"))) {
+            t = t.substring(1, t.length() - 1).trim();
+        }
+        if (t.equals("-") || t.equals("—") || t.isEmpty()) return "";
+        return t;
+    }
+
+    static String http(String method, String url, String key, String body) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setRequestMethod(method);
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(45000);
+        c.setRequestProperty("x-goog-api-key", key);
+        if (body != null) {
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            try (OutputStream os = c.getOutputStream()) {
+                os.write(body.getBytes(StandardCharsets.UTF_8));
+            }
+        }
+        int code = c.getResponseCode();
+        InputStream in = code < 300 ? c.getInputStream() : c.getErrorStream();
+        String text = "";
+        if (in != null) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+            in.close();
+            text = bo.toString("UTF-8");
+        }
+        c.disconnect();
+        if (code >= 300) throw new ApiException(code, text);
+        return text;
+    }
+}

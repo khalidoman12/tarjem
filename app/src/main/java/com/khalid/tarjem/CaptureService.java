@@ -25,6 +25,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.speech.tts.TextToSpeech;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -36,6 +37,8 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.Locale;
 import java.util.concurrent.LinkedBlockingDeque;
@@ -50,7 +53,16 @@ public class CaptureService extends Service {
     static final int RATE = 16000;
 
     final Handler main = new Handler(Looper.getMainLooper());
-    final LinkedBlockingDeque<byte[]> queue = new LinkedBlockingDeque<>();
+    /** One spoken sentence and the moment it ended, to measure how late the subtitle is. */
+    static final class Utterance {
+        final byte[] pcm;
+        final long endMs;
+        Utterance(byte[] pcm, long endMs) { this.pcm = pcm; this.endMs = endMs; }
+    }
+
+    static final Object SUB_TOKEN = new Object();
+
+    final LinkedBlockingDeque<Utterance> queue = new LinkedBlockingDeque<>();
     final LinkedList<String> history = new LinkedList<>();
 
     SharedPreferences prefs;
@@ -88,6 +100,9 @@ public class CaptureService extends Service {
     final Runnable clearText = () -> {
         if (subText != null) subText.setVisibility(View.GONE);
     };
+
+    volatile String listening = "يستمع…";
+    volatile long lastDelayMs = -1;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -179,14 +194,30 @@ public class CaptureService extends Service {
         return true;
     }
 
-    /** Reads 100 ms blocks and cuts clips at natural pauses, between chunkSec and chunkSec+4 seconds. */
+    /**
+     * Cuts the audio into whole sentences: speech starts when the sound rises clearly above the
+     * background, and a sentence ends at the speaker's pause. A very long sentence is cut at its
+     * quietest moment instead of mid-word. Also notices when no sound arrives at all.
+     */
     void captureLoop() {
-        short[] buf = new short[RATE / 10];
+        final int frame = RATE / 50;                    // 20 ms
+        final int pauseFrames, maxFrames;               // pause that ends a sentence, longest sentence
+        if (chunkSec <= 2) { pauseFrames = 15; maxFrames = 250; }        // 0.3 s, 5 s
+        else if (chunkSec >= 6) { pauseFrames = 35; maxFrames = 600; }   // 0.7 s, 12 s
+        else { pauseFrames = 22; maxFrames = 400; }                      // 0.45 s, 8 s
+        final int preRoll = 15;                         // keep 0.3 s before the first word
+        final int minSpeech = 15;                       // ignore blips under 0.3 s
+
+        short[] buf = new short[frame];
+        ArrayDeque<byte[]> pre = new ArrayDeque<>();
         ByteArrayOutputStream clip = new ByteArrayOutputStream();
-        int blocks = 0, quietRun = 0;
-        boolean speech = false;
-        int minBlocks = chunkSec * 10;
-        int maxBlocks = (chunkSec + 3) * 10;
+        ArrayList<Float> levels = new ArrayList<>();
+        boolean inSpeech = false;
+        int speechFrames = 0, silenceRun = 0, onsetRun = 0;
+        double floor = 200;
+        long zeroSince = SystemClock.uptimeMillis();
+        boolean warnedSilent = false;
+
         while (running) {
             AudioRecord r = recorder;
             if (r == null) break;
@@ -195,30 +226,92 @@ public class CaptureService extends Service {
                 try { Thread.sleep(20); } catch (InterruptedException ignored) { }
                 continue;
             }
-            if (paused) {
-                clip.reset(); blocks = 0; quietRun = 0; speech = false;
-                continue;
-            }
+            long now = SystemClock.uptimeMillis();
             double sum = 0;
+            int peak = 0;
+            byte[] bytes = new byte[n * 2];
             for (int i = 0; i < n; i++) {
-                short s = buf[i];
-                sum += (double) s * s;
-                clip.write(s & 0xff);
-                clip.write((s >> 8) & 0xff);
+                short v = buf[i];
+                sum += (double) v * v;
+                peak = Math.max(peak, Math.abs((int) v));
+                bytes[2 * i] = (byte) (v & 0xff);
+                bytes[2 * i + 1] = (byte) ((v >> 8) & 0xff);
             }
             double rms = Math.sqrt(sum / n);
-            blocks++;
-            if (rms > 250) { speech = true; quietRun = 0; } else { quietRun++; }
 
-            boolean cut = (blocks >= minBlocks && quietRun >= 2) || blocks >= maxBlocks;
-            if (cut) {
-                if (speech) {
-                    while (queue.size() >= 2) queue.pollFirst();
-                    queue.offerLast(clip.toByteArray());
+            // Pure digital silence for a while: the video is paused, or the app blocks capture.
+            if (peak == 0) {
+                if (!warnedSilent && now - zeroSince > 10_000 && !paused) {
+                    warnedSilent = true;
+                    setStatus("ما يوصلني صوت: الفيديو واقف، أو هذا التطبيق يمنع التقاط صوته");
                 }
-                clip.reset(); blocks = 0; quietRun = 0; speech = false;
+            } else {
+                zeroSince = now;
+                if (warnedSilent) { warnedSilent = false; setStatus(listening); }
+            }
+
+            if (paused) {
+                clip.reset(); levels.clear(); pre.clear();
+                inSpeech = false; speechFrames = 0; silenceRun = 0; onsetRun = 0;
+                continue;
+            }
+
+            // The background level follows the video, so music or noise does not count as speech.
+            if (!inSpeech) {
+                if (rms < floor * 2) floor = floor * 0.95 + rms * 0.05;
+                else floor += (rms - floor) * 0.002;
+                floor = Math.max(30, Math.min(3000, floor));
+            }
+            boolean speech = rms > Math.max(floor * 2.5, 150);
+
+            if (!inSpeech) {
+                pre.addLast(bytes);
+                while (pre.size() > preRoll) pre.removeFirst();
+                onsetRun = speech ? onsetRun + 1 : 0;
+                if (onsetRun >= 2) {
+                    inSpeech = true;
+                    clip.reset(); levels.clear();
+                    for (byte[] b : pre) { clip.write(b, 0, b.length); levels.add(0f); }
+                    pre.clear();
+                    speechFrames = onsetRun;
+                    silenceRun = 0;
+                }
+                continue;
+            }
+
+            clip.write(bytes, 0, bytes.length);
+            levels.add((float) rms);
+            if (speech) { speechFrames++; silenceRun = 0; } else { silenceRun++; }
+
+            if (silenceRun >= pauseFrames) {
+                if (speechFrames >= minSpeech) {
+                    byte[] all = clip.toByteArray();
+                    int keep = Math.max(0, all.length - Math.max(0, silenceRun - 8) * frame * 2);
+                    emit(java.util.Arrays.copyOf(all, keep), now - silenceRun * 20L);
+                }
+                clip.reset(); levels.clear();
+                inSpeech = false; speechFrames = 0; silenceRun = 0; onsetRun = 0;
+            } else if (levels.size() >= maxFrames) {
+                // Cut at the quietest moment of the last 1.5 s and carry the rest into the next sentence.
+                int from = Math.max(1, levels.size() - 75), to = levels.size() - 10, cut = to;
+                float low = Float.MAX_VALUE;
+                for (int i = from; i < to; i++) if (levels.get(i) < low) { low = levels.get(i); cut = i; }
+                byte[] all = clip.toByteArray();
+                int at = cut * frame * 2;
+                emit(java.util.Arrays.copyOf(all, at), now - (levels.size() - cut) * 20L);
+                clip.reset();
+                clip.write(all, at, all.length - at);
+                levels = new ArrayList<>(levels.subList(cut, levels.size()));
+                speechFrames = levels.size();
             }
         }
+    }
+
+    /** Queues a sentence; if the phone falls behind, old sentences are dropped to stay with the video. */
+    void emit(byte[] pcm, long endMs) {
+        if (pcm.length < RATE / 2) return;              // under 0.25 s: nothing worth hearing
+        while (queue.size() >= 3) queue.pollFirst();
+        queue.offerLast(new Utterance(pcm, endMs));
     }
 
     void loadModels(boolean refresh) {
@@ -340,25 +433,35 @@ public class CaptureService extends Service {
         }
         smart = prefs.getBoolean("smart", true) && !key.isEmpty();
         if (smart) loadModels(false);
-        setStatus("يستمع… (داخل الجوال)");
+        listening = "يستمع… بدون إنترنت";
+        setStatus(listening);
+        String prevSaid = "", prevLang = "";
         while (running) {
-            byte[] pcm;
+            Utterance u;
             try {
-                pcm = queue.pollFirst(500, TimeUnit.MILLISECONDS);
+                u = queue.pollFirst(500, TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 break;
             }
-            if (pcm == null || paused) continue;
+            if (u == null || paused) continue;
             setStatus("يسمع…");
             try {
-                String[] heard = local.hear(pcm);
+                String[] heard = local.hear(u.pcm, prevSaid);
                 String lang = heard[0], said = heard[1];
-                if (said.isEmpty()) { setStatus("يستمع… (داخل الجوال)"); continue; }
-                String quick = local.translate(lang, said);
+                if (said.isEmpty()) { setStatus(listening); continue; }
+                if (!lang.equals(prevLang)) prevSaid = "";
+                // The original words show at once in grey, then the Arabic replaces them.
+                if (running && !paused && !"ar".equals(lang)) showDraft(said);
+                String translated = local.translate(lang, said);
+                final String quick = translated != null ? translated
+                        : said + "  (لغة «" + lang + "» ما لها ترجمة بدون إنترنت للحين)";
+                prevSaid = said;
+                prevLang = lang;
                 final int my = ++seq;
                 final String ctx = String.join("\n", history);
                 if (running && !paused && !quick.isEmpty()) {
                     showText(quick);
+                    lastDelayMs = SystemClock.uptimeMillis() - u.endMs;
                     if (!smart) speak(quick);
                 }
                 history.add(quick);
@@ -389,7 +492,8 @@ public class CaptureService extends Service {
                         }
                     });
                 }
-                setStatus("يستمع… (داخل الجوال" + (smart ? " + جيميناي" : "") + ")");
+                setStatus(listening + (smart ? " + جيميناي" : "")
+                        + (lastDelayMs >= 0 ? String.format(Locale.US, " · تأخير %.1f ث", lastDelayMs / 1000.0) : ""));
             } catch (Exception e) {
                 setStatus("خطأ بسيط، أكمل… " + e.getClass().getSimpleName());
             }
@@ -409,16 +513,16 @@ public class CaptureService extends Service {
         }
         setStatus("يستمع…");
         while (running) {
-            byte[] pcm;
+            Utterance u;
             try {
-                pcm = queue.pollFirst(500, TimeUnit.MILLISECONDS);
+                u = queue.pollFirst(500, TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 break;
             }
-            if (pcm == null || paused) continue;
+            if (u == null || paused) continue;
             setStatus("يترجم…");
             try {
-                String text = translateClip(pcm);
+                String text = translateClip(u.pcm);
                 errorStreak = 0;
                 if (!text.isEmpty() && running && !paused) {
                     history.add(text);
@@ -580,6 +684,7 @@ public class CaptureService extends Service {
         subText.setShadowLayer(4, 0, 2, Color.BLACK);
         subText.setLineSpacing(0, 1.05f);
         subText.setMaxLines(3);
+        subText.setEllipsize(android.text.TextUtils.TruncateAt.START);
         subText.setPadding(0, dp(2), 0, dp(2));
         subText.setText("جاهز… شغّل أي مقطع");
 
@@ -640,7 +745,7 @@ public class CaptureService extends Service {
         queue.clear();
         if (paused && tts != null) tts.stop();
         pauseBtn.setText(paused ? "▶" : "⏸");
-        setStatus(paused ? "متوقف مؤقتاً" : "يستمع…");
+        setStatus(paused ? "متوقف مؤقتاً" : listening);
     }
 
     void setStatus(String s) {
@@ -649,13 +754,39 @@ public class CaptureService extends Service {
         });
     }
 
+    /** Shows the Arabic like a film subtitle: two lines a screen, each screen long enough to read. */
     void showText(String t) {
+        java.util.List<String> pages = Subtitles.pages(t);
         main.post(() -> {
             if (subText == null) return;
-            subText.setText(t);
-            subText.setVisibility(View.VISIBLE);
+            main.removeCallbacksAndMessages(SUB_TOKEN);
             main.removeCallbacks(clearText);
-            main.postDelayed(clearText, 6000);
+            long at = 0;
+            for (String page : pages) {
+                main.postDelayed(() -> {
+                    if (subText == null) return;
+                    subText.setTextColor(Color.WHITE);
+                    subText.setTextSize(textSize);
+                    subText.setText(page);
+                    subText.setVisibility(View.VISIBLE);
+                }, SUB_TOKEN, at);
+                at += Subtitles.readMs(page);
+            }
+            main.postDelayed(clearText, SUB_TOKEN, at + 1500);
+        });
+    }
+
+    /** The words as heard, small and grey, while the translation is being made. */
+    void showDraft(String original) {
+        main.post(() -> {
+            if (subText == null) return;
+            main.removeCallbacksAndMessages(SUB_TOKEN);
+            main.removeCallbacks(clearText);
+            subText.setTextColor(0xFFB8B8B8);
+            subText.setTextSize(Math.max(11, textSize * 0.8f));
+            subText.setText(original);
+            subText.setVisibility(View.VISIBLE);
+            main.postDelayed(clearText, SUB_TOKEN, 8000);
         });
     }
 
@@ -695,6 +826,7 @@ public class CaptureService extends Service {
         } catch (Exception ignored) { }
         projection = null;
         main.removeCallbacks(clearText);
+        main.removeCallbacksAndMessages(SUB_TOKEN);
         try {
             if (overlay != null && wm != null) wm.removeView(overlay);
         } catch (Exception ignored) { }

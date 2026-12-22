@@ -32,7 +32,10 @@ public class LocalEngine {
     boolean ok() { return ctx != 0; }
 
     /** Returns {language, original text}; text is "" when nothing intelligible was said. */
-    String[] hear(byte[] pcm16) {
+    String[] hear(byte[] pcm16) { return hear(pcm16, ""); }
+
+    /** Same, with the previous sentence as a hint so names and spelling stay consistent. */
+    String[] hear(byte[] pcm16, String prompt) {
         int n = pcm16.length / 2;
         float[] f = new float[n];
         for (int i = 0; i < n; i++) {
@@ -40,7 +43,9 @@ public class LocalEngine {
             f[i] = s / 32768f;
         }
         String lang = stickyLang != null && langVotes >= 3 ? stickyLang : "auto";
-        String out = Whisper.transcribe(ctx, f, threads, lang);
+        String hint = prompt == null ? "" : prompt.trim();
+        if (hint.length() > 200) hint = hint.substring(hint.length() - 200);
+        String out = Whisper.transcribe(ctx, f, threads, lang, hint);
         int tab = out.indexOf('\t');
         String detected = tab > 0 ? out.substring(0, tab) : "";
         String text = tab >= 0 ? out.substring(tab + 1).trim() : out.trim();
@@ -51,6 +56,8 @@ public class LocalEngine {
         }
         text = text.replaceAll("\\[[^\\]]*\\]|\\([^)]*\\)|♪", "").trim();
         if (GroqClient.isArtifact(text)) text = "";
+        // Whisper sometimes just repeats the hint when it hears nothing new.
+        if (!hint.isEmpty() && (text.equalsIgnoreCase(hint) || (text.length() > 12 && hint.endsWith(text)))) text = "";
         return new String[]{detected.isEmpty() ? (stickyLang == null ? "en" : stickyLang) : detected, text};
     }
 
@@ -58,7 +65,7 @@ public class LocalEngine {
     String translate(String lang, String text) throws Exception {
         if (lang.equals("ar")) return text;
         String src = TranslateLanguage.fromLanguageTag(lang);
-        if (src == null) src = TranslateLanguage.ENGLISH;
+        if (src == null) return null;          // the offline translator has no pack for this language
         Translator t = translators.get(src);
         if (t == null) {
             t = Translation.getClient(new TranslatorOptions.Builder()

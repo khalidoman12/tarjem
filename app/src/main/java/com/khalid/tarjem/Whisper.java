@@ -6,5 +6,5 @@ public class Whisper {
 
     static native long init(String modelPath);
     static native void free(long ctx);
-    static native String transcribe(long ctx, float[] samples, int threads, String language);
+    static native String transcribe(long ctx, float[] samples, int threads, String language, String prompt);
 }

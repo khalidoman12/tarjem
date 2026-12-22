@@ -100,6 +100,9 @@ public class MainActivity extends Activity {
         TextView sub = label("ترجمة عربية فورية فوق أي فيديو، في اليوتيوب وأي تطبيق ثاني.", 15, false);
         sub.setTextColor(0xFF4B5563);
         root.addView(sub);
+        TextView ver = label("النسخة 5.0: ترجمة بالجمل الكاملة بدون إنترنت، مع قياس التأخير", 13, false);
+        ver.setTextColor(0xFF6B7280);
+        root.addView(ver);
 
         root.addView(label("مفتاح جيميناي", 17, true));
         keyInput = new EditText(this);
@@ -191,11 +194,11 @@ public class MainActivity extends Activity {
         modeGroup.check(prefs.getBoolean("dub", false) ? 102 : 101);
         root.addView(modeGroup);
 
-        root.addView(label("السرعة أو الدقة", 17, true));
+        root.addView(label("متى تطلع الترجمة", 17, true));
         speedGroup = new RadioGroup(this);
-        speedGroup.addView(radio("فوري (أسرع شي)", 2));
-        speedGroup.addView(radio("سريع ودقيق (أنصح فيه)", 3));
-        speedGroup.addView(radio("أدق (جمل أطول، تأخير أكثر)", 6));
+        speedGroup.addView(radio("فوري: عند أقصر وقفة في الكلام", 2));
+        speedGroup.addView(radio("جمل كاملة (أنصح فيه)", 3));
+        speedGroup.addView(radio("جمل طويلة: أدق، وتأخير أكثر", 6));
         int chunk = prefs.getInt("chunk", 3);
         if (chunk != 2 && chunk != 3 && chunk != 6) chunk = 3;
         speedGroup.check(chunk);
@@ -224,7 +227,9 @@ public class MainActivity extends Activity {
                 + "• لما يطلب منك مشاركة الشاشة، اختر «الشاشة بأكملها».\n"
                 + "• اسحب شريط الترجمة لفوق أو تحت عشان ما يغطي الفيديو.\n"
                 + "• في الدبلجة، نزّل صوت الفيديو شوي عشان تسمع الصوت العربي.\n"
-                + "• بعض التطبيقات المحمية مثل نتفليكس تمنع التقاط صوتها.", 14, false);
+                + "• الكلام الرمادي هو اللي سمعه التطبيق، وبعد لحظة تطلع ترجمته بالعربي.\n"
+                + "• «تأخير» في الشريط = الوقت من نهاية الجملة لين تطلع ترجمتها.\n"
+                + "• بعض التطبيقات المحمية مثل نتفليكس تمنع التقاط صوتها، والشريط بيقولك إذا ما وصله صوت.", 14, false);
         tips.setTextColor(0xFF4B5563);
         root.addView(tips);
 

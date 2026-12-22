@@ -60,6 +60,123 @@ public class WatchActivity extends Activity {
     volatile boolean ttsReady = false;
     boolean dub;
 
+    // 0 = deciding, 1 = using YouTube's transcript, 2 = Gemini watches the video
+    volatile int mode = 0;
+    volatile boolean pendingVideoMode = false, arabicTrack = false;
+    volatile String captionUrl = null;
+    java.util.Map<String, String> captionHeaders;
+
+    boolean fullyCached() {
+        return cachedSegs.contains(-1L);
+    }
+
+    void startVideoMode() {
+        if (mode == 2 || destroyed) return;
+        if (duration <= 0) { pendingVideoMode = true; return; }
+        mode = 2;
+        pendingVideoMode = false;
+        js("hideCaps();hold()");
+        planSegments();
+        new Thread(this::translateLoop, "tarjem-film").start();
+    }
+
+    /** Download YouTube's timed transcript, group it into subtitle lines, translate in batches. */
+    void transcriptLoop() {
+        try {
+            String u = captionUrl.replaceAll("([?&])fmt=[^&]*", "$1").replaceAll("&&", "&");
+            u += (u.contains("?") ? "&" : "?") + "fmt=json3";
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(20000);
+            if (captionHeaders != null) for (java.util.Map.Entry<String, String> h : captionHeaders.entrySet()) {
+                c.setRequestProperty(h.getKey(), h.getValue());
+            }
+            c.setRequestProperty("User-Agent", userAgent);
+            java.io.InputStream in = c.getInputStream();
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+            in.close();
+            List<double[]> times = new ArrayList<>();
+            List<String> lines = new ArrayList<>();
+            Transcript.build(new JSONObject(bo.toString("UTF-8")), times, lines);
+            if (lines.isEmpty()) throw new Exception("empty");
+            js("hideCaps();hold()");
+            translateLines(times, lines);
+        } catch (Exception e) {
+            main.post(() -> { mode = 0; startVideoMode(); });
+        }
+    }
+
+    void translateLines(List<double[]> times, List<String> lines) {
+        if (arabicTrack) {
+            JSONArray all = new JSONArray();
+            try {
+                for (int i = 0; i < lines.size(); i++) {
+                    all.put(new JSONObject().put("s", times.get(i)[0]).put("e", times.get(i)[1]).put("t", lines.get(i)));
+                }
+            } catch (Exception ignored) { }
+            deliver(all, true);
+            js("begin()");
+            status("ترجمة عربية أصلية من صاحب المقطع ✓");
+            return;
+        }
+        loadModels();
+        status("أترجم النص بالمعنى… (" + lines.size() + " جملة)");
+        int i = 0;
+        boolean playing = false;
+        while (i < lines.size() && !destroyed) {
+            int size = playing ? 70 : 25;                // small first batch: start watching sooner
+            int end = Math.min(lines.size(), i + size);
+            try {
+                JSONArray got = Transcript.translateBatch(this, key, models, lines, i, end, context());
+                JSONArray cues = new JSONArray();
+                for (int k = 0; k < got.length(); k++) {
+                    JSONObject g = got.getJSONObject(k);
+                    int idx = g.optInt("i", -1);
+                    String t = g.optString("t", "").trim();
+                    if (idx < i || idx >= end || t.isEmpty()) continue;
+                    cues.put(new JSONObject().put("s", times.get(idx)[0]).put("e", times.get(idx)[1]).put("t", t));
+                }
+                deliver(cues, end >= lines.size());
+                if (!playing) { playing = true; js("begin()"); }
+                status(end < lines.size()
+                        ? "مترجم " + minutes(times.get(end - 1)[1]) + "… أكمل الباقي"
+                        : "✓ ترجمت المقطع كامل");
+                if (end >= lines.size()) main.postDelayed(() -> status(""), 4000);
+                i = end;
+            } catch (Exception e) {
+                status("الخدمة زحمة، أعيد المحاولة… " + shortErr(e));
+                sleep(5000);
+            }
+        }
+    }
+
+    void deliver(JSONArray cues, boolean complete) {
+        synchronized (allCues) {
+            for (int k = 0; k < cues.length(); k++) allCues.put(cues.opt(k));
+        }
+        if (pageReady) js("addCues(" + cues + ")");
+        if (complete) cachedSegs.add(-1L);
+        saveCacheFlat();
+    }
+
+    void saveCacheFlat() {
+        try {
+            JSONArray d = new JSONArray();
+            for (Long x : cachedSegs) d.put(x);
+            for (Seg sg : segs) if (sg.done) d.put((long) sg.start);
+            JSONObject o;
+            synchronized (allCues) { o = new JSONObject().put("cues", allCues).put("done", d); }
+            try (FileOutputStream out = new FileOutputStream(cacheFile())) {
+                out.write(o.toString().getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) { }
+    }
+
+    String userAgent = "";
+
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
     protected void onCreate(Bundle b) {
@@ -95,7 +212,20 @@ public class WatchActivity extends Activity {
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
         ws.setMediaPlaybackRequiresUserGesture(false);
+        userAgent = ws.getUserAgentString();
         web.setWebChromeClient(new WebChromeClient());
+        web.setWebViewClient(new android.webkit.WebViewClient() {
+            @Override
+            public android.webkit.WebResourceResponse shouldInterceptRequest(WebView v, android.webkit.WebResourceRequest r) {
+                String u = r.getUrl().toString();
+                if (mode == 1 && captionUrl == null && u.contains("/api/timedtext")) {
+                    captionUrl = u;
+                    captionHeaders = r.getRequestHeaders();
+                    new Thread(WatchActivity.this::transcriptLoop, "tarjem-transcript").start();
+                }
+                return null;
+            }
+        });
         web.addJavascriptInterface(new Bridge(), "Android");
         web.loadDataWithBaseURL(ORIGIN + "/", page(videoId, prefs.getFloat("filmSize", 16f), prefs.getFloat("filmOffset", 0f)),
                 "text/html", "utf-8", null);
@@ -152,7 +282,16 @@ public class WatchActivity extends Activity {
                 + "var cues=[],player,shown=-1,spoken=-1,durSent=false,off=" + off + ";"
                 + "function onYouTubeIframeAPIReady(){player=new YT.Player('player',{videoId:'" + id + "',"
                 + "playerVars:{playsinline:1,fs:0,rel:0,cc_load_policy:0,iv_load_policy:3,origin:'" + ORIGIN + "'},"
-                + "events:{onReady:function(){Android.ready();},onError:function(e){Android.error(e.data);}}});}"
+                + "events:{onReady:function(){Android.ready();},onStateChange:function(e){if(e.data==1&&!capTried){capTried=true;setTimeout(tryCaps,600);}},"
+                + "onError:function(e){Android.error(e.data);}}});}"
+                + "var capTried=false;"
+                + "function warm(){player.mute();player.playVideo();}"
+                + "function tryCaps(){try{player.loadModule('captions');}catch(x){}var n=0;var iv=setInterval(function(){n++;var tl=[];"
+                + "try{tl=player.getOption('captions','tracklist')||[];}catch(x){}if(tl.length||n>25){clearInterval(iv);Android.tracks(JSON.stringify(tl));}},300);}"
+                + "function useTrack(i){try{var tl=player.getOption('captions','tracklist');player.setOption('captions','track',tl[i]);}catch(x){}}"
+                + "function hideCaps(){try{player.setOption('captions','track',{});}catch(x){}try{player.unloadModule('captions');}catch(x){}}"
+                + "function hold(){try{player.pauseVideo();player.seekTo(0,true);}catch(x){}}"
+                + "function begin(){try{player.seekTo(0,true);player.unMute();player.playVideo();}catch(x){}}"
                 + "function addCues(a){cues=cues.concat(a);cues.sort(function(x,y){return x.s-y.s});shown=-2;}"
                 + "function fs(px){var r=document.styleSheets[0].cssRules;for(var i=0;i<r.length;i++){if(r[i].selectorText=='#sub span')r[i].style.fontSize=px+'px';}}"
                 + "function st(t){document.getElementById('st').textContent=t;}"
@@ -184,17 +323,27 @@ public class WatchActivity extends Activity {
 
         @JavascriptInterface public void ready() {
             pageReady = true;
+            if (fullyCached()) {
+                status("الترجمة جاهزة من قبل ✓");
+                js("begin()");
+            } else {
+                synchronized (allCues) {                // old or partial cache: start clean
+                    while (allCues.length() > 0) allCues.remove(0);
+                }
+                cachedSegs.clear();
+                status("أجيب نص المقطع من يوتيوب…");
+                js("warm()");
+                // If YouTube shows no transcript in time, fall back to letting Gemini watch the video.
+                main.postDelayed(() -> { if (mode == 0) startVideoMode(); }, 15000);
+            }
             synchronized (allCues) {
                 if (allCues.length() > 0) js("addCues(" + allCues + ")");
             }
         }
 
         @JavascriptInterface public void duration(double d) {
-            if (started) return;
             duration = d;
-            started = true;
-            planSegments();
-            new Thread(WatchActivity.this::translateLoop, "tarjem-film").start();
+            if (pendingVideoMode) startVideoMode();
         }
 
         @JavascriptInterface public void error(int code) {
@@ -203,6 +352,33 @@ public class WatchActivity extends Activity {
             } else {
                 status("يوتيوب رفض تشغيل المقطع (" + code + ")");
             }
+        }
+
+        /** YouTube's own caption tracks for this video: pick the best one to translate. */
+        @JavascriptInterface public void tracks(String json) {
+            if (mode != 0) return;
+            int pick = -1;
+            try {
+                JSONArray tl = new JSONArray(json);
+                int manual = -1, asr = -1;
+                for (int i = 0; i < tl.length(); i++) {
+                    JSONObject t = tl.getJSONObject(i);
+                    String lang = t.optString("languageCode", "");
+                    boolean auto = "asr".equals(t.optString("kind")) || t.optString("vss_id").startsWith("a.");
+                    if (!auto && lang.startsWith("ar")) { arabicTrack = true; pick = i; break; }
+                    if (auto && asr < 0) asr = i;
+                    if (!auto && manual < 0) manual = i;
+                }
+                if (pick < 0) pick = manual >= 0 ? manual : asr;
+            } catch (Exception ignored) { }
+            if (pick < 0) {
+                main.post(WatchActivity.this::startVideoMode);
+                return;
+            }
+            mode = 1;
+            final int choice = pick;
+            js("useTrack(" + choice + ")");
+            main.postDelayed(() -> { if (mode == 1 && captionUrl == null) startVideoMode(); }, 9000);
         }
 
         @JavascriptInterface public void size(int delta) {
@@ -272,6 +448,8 @@ public class WatchActivity extends Activity {
         while (!destroyed) {
             Seg s = nextSeg();
             if (s == null) {
+                cachedSegs.add(-1L);
+                saveCacheFlat();
                 status("✓ ترجمت المقطع كامل");
                 main.postDelayed(() -> status(""), 4000);
                 return;
@@ -284,10 +462,10 @@ public class WatchActivity extends Activity {
                 }
                 if (pageReady) js("addCues(" + cues + ")");
                 s.done = true;
-                saveCache();
+                saveCacheFlat();
                 if (!playing) {
                     playing = true;
-                    js("play()");
+                    js("begin()");
                 }
                 int d = doneCount();
                 status(d < segs.size()
